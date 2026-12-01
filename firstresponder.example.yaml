@@ -1,0 +1,90 @@
+# Copy to firstresponder.yaml and edit. Secrets go in .env, never here.
+
+slash_command: /ir          # must match slack_manifest.yaml
+identifier_prefix: IR       # incidents are IR-1, IR-2, ...
+
+channel:
+  prefix: ir
+  date_format: "%Y-%m-%d"   # -> ir-2026-12-02-security-phishing-of-finance-team
+  timezone: America/Chicago # used for the date in the channel name
+  private: true
+
+# Optional: a wider channel (by ID, e.g. C0123456789) told that an incident
+# exists. It gets the identifier, type and severity only, never the name or summary.
+announce_channel:
+
+severities:
+  - {slug: sev1, name: SEV1 - Critical}
+  - {slug: sev2, name: SEV2 - High}
+  - {slug: sev3, name: SEV3 - Medium}
+  - {slug: sev4, name: SEV4 - Low}
+
+statuses:                    # "resolved" is added by /ir resolve
+  - Investigating
+  - Identified
+  - Contained
+  - Monitoring
+
+# Roles besides the built-in Incident Lead (at most 6; [] for none).
+roles:
+  - {slug: comms, name: Communications Lead}
+  - {slug: tech, name: Technical Lead}
+  - {slug: scribe, name: Scribe}
+
+default_incident_type: security
+default_next_update_minutes: 60
+reminder_minutes_before: 10
+pin_kickoff_message: true
+
+zoom:
+  enabled: false
+  topic: "Incident bridge {identifier}"   # {identifier}, {name}, {type}; keep names out of Zoom if sensitive
+  user: me
+
+# Bookmarked in every incident channel.
+default_bookmarks:
+  - title: Incident Response Plan
+    url: https://example.com/security/incident-response-plan
+
+# REST API (see README). Keep host 127.0.0.1 unless a reverse proxy with TLS sits in front.
+api:
+  enabled: false
+  host: 127.0.0.1
+  port: 8080
+
+# Outbound webhooks: every incident event is POSTed, signed with HMAC-SHA256.
+# The secret is read from the environment variable named in secret_env.
+# Leave out "events" to receive every event type.
+webhooks: []
+#  - name: siem
+#    url: https://siem.example.com/firstresponder
+#    secret_env: WEBHOOK_SIEM_SECRET
+#    events: [incident.declared, incident.severity_changed, incident.resolved]
+
+# invite_users: Slack user IDs (U...) or email addresses.
+# invite_groups: Slack user group handles or IDs (S...). Needs a paid Slack plan.
+incident_types:
+  security:
+    name: Security
+    invite_users: []
+    invite_groups: []
+    bookmarks:
+      - title: Security incident playbook
+        url: https://example.com/playbooks/security
+  phishing:
+    name: Phishing
+    channel_slug: phishing
+    bookmarks:
+      - title: Phishing playbook
+        url: https://example.com/playbooks/phishing
+  data_breach:
+    name: Data breach
+    channel_slug: databreach
+    bookmarks:
+      - title: Data breach playbook
+        url: https://example.com/playbooks/data-breach
+      - title: Breach notification requirements
+        url: https://example.com/legal/breach-notification
+  infrastructure:
+    name: Infrastructure
+    zoom: false

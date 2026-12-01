@@ -1,0 +1,351 @@
+"""Load and validate firstresponder.yaml: incident types (who to invite, which
+playbooks to bookmark), severities, statuses, channel naming, Zoom and
+reminders. Secrets come from environment variables, never from this file."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from zoneinfo import ZoneInfo
+
+import yaml
+
+from .naming import slugify
+
+
+class ConfigError(ValueError):
+    """The config file is missing something or has a value we cannot use."""
+
+
+@dataclass(frozen=True)
+class Link:
+    title: str
+    url: str
+
+
+@dataclass(frozen=True)
+class Choice:
+    slug: str
+    name: str
+
+
+@dataclass(frozen=True)
+class IncidentType:
+    slug: str
+    name: str
+    channel_slug: str
+    invite_users: tuple[str, ...] = ()
+    invite_groups: tuple[str, ...] = ()
+    bookmarks: tuple[Link, ...] = ()
+    zoom: bool = True
+
+
+@dataclass(frozen=True)
+class ZoomSettings:
+    enabled: bool = False
+    topic: str = "Incident bridge {identifier}"
+    user: str = "me"
+
+
+@dataclass(frozen=True)
+class WebhookTarget:
+    """An outbound webhook. The signing secret is read from the environment
+    variable named by secret_env, so it never sits in this file."""
+
+    name: str
+    url: str
+    secret_env: str
+    events: tuple[str, ...] = ()  # empty: every event
+
+    def wants(self, event_type: str) -> bool:
+        return not self.events or event_type in self.events
+
+
+@dataclass(frozen=True)
+class ApiSettings:
+    enabled: bool = False
+    host: str = "127.0.0.1"
+    port: int = 8080
+
+
+DEFAULT_SEVERITIES = (
+    Choice("sev1", "SEV1 - Critical"),
+    Choice("sev2", "SEV2 - High"),
+    Choice("sev3", "SEV3 - Medium"),
+    Choice("sev4", "SEV4 - Low"),
+)
+DEFAULT_STATUSES = (
+    Choice("investigating", "Investigating"),
+    Choice("identified", "Identified"),
+    Choice("contained", "Contained"),
+    Choice("monitoring", "Monitoring"),
+)
+RESOLVED = Choice("resolved", "Resolved")
+# The Incident Lead is built in (every incident has one); these are the extra roles.
+DEFAULT_ROLES = (
+    Choice("comms", "Communications Lead"),
+    Choice("tech", "Technical Lead"),
+    Choice("scribe", "Scribe"),
+)
+DEFAULT_TYPES = (IncidentType("security", "Security", "security"),)
+
+
+@dataclass(frozen=True)
+class Config:
+    slash_command: str = "/ir"
+    identifier_prefix: str = "IR"
+    channel_prefix: str = "ir"
+    channel_date_format: str = "%Y-%m-%d"
+    private_channels: bool = True
+    timezone: str = "UTC"
+    announce_channel: str | None = None
+    severities: tuple[Choice, ...] = DEFAULT_SEVERITIES
+    statuses: tuple[Choice, ...] = DEFAULT_STATUSES
+    roles: tuple[Choice, ...] = DEFAULT_ROLES
+    incident_types: tuple[IncidentType, ...] = DEFAULT_TYPES
+    default_incident_type: str | None = None
+    default_next_update_minutes: int = 60
+    reminder_minutes_before: int = 0
+    pin_kickoff_message: bool = True
+    zoom: ZoomSettings = field(default_factory=ZoomSettings)
+    default_bookmarks: tuple[Link, ...] = ()
+    webhooks: tuple[WebhookTarget, ...] = ()
+    api: ApiSettings = field(default_factory=ApiSettings)
+
+    def webhook_routes(self, event_type: str) -> list[str]:
+        return [w.name for w in self.webhooks if w.wants(event_type)]
+
+    @property
+    def tz(self) -> ZoneInfo:
+        return ZoneInfo(self.timezone)
+
+    def incident_type(self, slug: str | None) -> IncidentType | None:
+        return next((t for t in self.incident_types if t.slug == slug), None)
+
+    def severity(self, slug: str | None) -> Choice | None:
+        return next((s for s in self.severities if s.slug == slug), None)
+
+    def status(self, slug: str | None) -> Choice | None:
+        if slug == RESOLVED.slug:
+            return RESOLVED
+        return next((s for s in self.statuses if s.slug == slug), None)
+
+
+_TOP_KEYS = {
+    "slash_command", "identifier_prefix", "channel", "announce_channel", "severities", "statuses", "roles",
+    "incident_types", "default_incident_type", "default_next_update_minutes", "reminder_minutes_before",
+    "pin_kickoff_message", "zoom", "default_bookmarks", "webhooks", "api",
+}
+_ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+_LOCAL_HTTP = re.compile(r"^http://(localhost|127\.0\.0\.1)(:\d+)?(/|$)")
+
+
+def _webhooks(raw) -> tuple[WebhookTarget, ...]:
+    from .events import EVENT_TYPES
+
+    out = []
+    for i, item in enumerate(_list(raw, "webhooks")):
+        where = f"webhooks[{i}]"
+        item = _mapping(item, where)
+        unknown = set(item) - {"name", "url", "secret_env", "events"}
+        if unknown:
+            raise ConfigError(f"{where}: unknown keys {sorted(unknown)}")
+        name = slugify(str(item.get("name") or ""))
+        url = str(item.get("url") or "").strip()
+        secret_env = str(item.get("secret_env") or "")
+        if not name:
+            raise ConfigError(f"{where} needs a name")
+        if not (url.startswith("https://") or _LOCAL_HTTP.match(url)):
+            raise ConfigError(f"{where}.url must use https:// (plain http is only allowed for localhost)")
+        if not _ENV_NAME.match(secret_env):
+            raise ConfigError(f"{where}.secret_env must name an environment variable, e.g. WEBHOOK_SIEM_SECRET")
+        events = tuple(str(e) for e in _list(item.get("events"), f"{where}.events"))
+        bad = [e for e in events if e not in EVENT_TYPES]
+        if bad:
+            raise ConfigError(f"{where}.events: unknown event types {bad}; known: {list(EVENT_TYPES)}")
+        out.append(WebhookTarget(name, url, secret_env, events))
+    if len({w.name for w in out}) != len(out):
+        raise ConfigError("webhooks have two entries with the same name")
+    return tuple(out)
+
+
+def _api(raw) -> ApiSettings:
+    raw = _mapping(raw, "api")
+    unknown = set(raw) - {"enabled", "host", "port"}
+    if unknown:
+        raise ConfigError(f"api: unknown keys {sorted(unknown)}")
+    return ApiSettings(
+        enabled=bool(raw.get("enabled", False)),
+        host=str(raw.get("host", "127.0.0.1")),
+        port=_int(raw.get("port"), "api.port", 8080, 1),
+    )
+_TYPE_KEYS = {"name", "channel_slug", "invite_users", "invite_groups", "bookmarks", "zoom"}
+_SLACK_USER_ID = re.compile(r"^[UW][A-Z0-9]{5,}$")
+_SLACK_CHANNEL_ID = re.compile(r"^[CG][A-Z0-9]{5,}$")
+
+
+def _mapping(raw, where: str) -> dict:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where} must be a mapping")
+    return raw
+
+
+def _list(raw, where: str) -> list:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ConfigError(f"{where} must be a list")
+    return raw
+
+
+def _links(raw, where: str) -> tuple[Link, ...]:
+    out = []
+    for i, item in enumerate(_list(raw, where)):
+        if not isinstance(item, dict) or not item.get("title") or not item.get("url"):
+            raise ConfigError(f"{where}[{i}] needs a title and a url")
+        url = str(item["url"]).strip()
+        if not url.startswith(("https://", "http://")):
+            raise ConfigError(f"{where}[{i}].url must start with https:// or http://")
+        out.append(Link(str(item["title"]).strip(), url))
+    return tuple(out)
+
+
+def _users(raw, where: str) -> tuple[str, ...]:
+    out = []
+    for item in _list(raw, where):
+        value = str(item).strip()
+        if not (_SLACK_USER_ID.match(value) or "@" in value.lstrip("@")):
+            raise ConfigError(
+                f"{where}: {value!r} must be a Slack user ID (U...) or an email address; "
+                "Slack @handles are not unique, so they are not accepted"
+            )
+        out.append(value)
+    return tuple(out)
+
+
+def _choices(raw, where: str, default: tuple[Choice, ...]) -> tuple[Choice, ...]:
+    if raw is None:
+        return default
+    if where == "roles" and raw == []:
+        return ()
+    out = []
+    for i, item in enumerate(_list(raw, where)):
+        if isinstance(item, str):
+            item = {"name": item}
+        if not isinstance(item, dict) or not item.get("name"):
+            raise ConfigError(f"{where}[{i}] needs a name")
+        name = str(item["name"]).strip()
+        slug = slugify(str(item.get("slug") or name))
+        if not slug:
+            raise ConfigError(f"{where}[{i}] needs a slug made of letters or numbers")
+        out.append(Choice(slug, name))
+    if not out:
+        raise ConfigError(f"{where} needs at least one entry")
+    if len({c.slug for c in out}) != len(out):
+        raise ConfigError(f"{where} has two entries with the same slug")
+    if any(c.slug == RESOLVED.slug for c in out) and where == "statuses":
+        raise ConfigError("statuses must not include resolved; /ir resolve sets it")
+    if where == "roles":
+        if any(c.slug == "lead" for c in out):
+            raise ConfigError("roles must not include lead; the Incident Lead is built in")
+        if len(out) > 6:
+            raise ConfigError("roles can have at most 6 entries")
+    return tuple(out)
+
+
+def _types(raw) -> tuple[IncidentType, ...]:
+    if raw is None:
+        return DEFAULT_TYPES
+    out = []
+    for key, spec in _mapping(raw, "incident_types").items():
+        where = f"incident_types.{key}"
+        spec = _mapping(spec, where)
+        unknown = set(spec) - _TYPE_KEYS
+        if unknown:
+            raise ConfigError(f"{where}: unknown keys {sorted(unknown)}")
+        slug = slugify(str(key))
+        if not slug:
+            raise ConfigError(f"{where}: the key must contain letters or numbers")
+        out.append(
+            IncidentType(
+                slug=slug,
+                name=str(spec.get("name") or str(key).replace("_", " ").title()),
+                channel_slug=slugify(str(spec.get("channel_slug") or slug)) or slug,
+                invite_users=_users(spec.get("invite_users"), f"{where}.invite_users"),
+                invite_groups=tuple(str(g).strip().lstrip("@") for g in _list(spec.get("invite_groups"), f"{where}.invite_groups")),
+                bookmarks=_links(spec.get("bookmarks"), f"{where}.bookmarks"),
+                zoom=bool(spec.get("zoom", True)),
+            )
+        )
+    if not out:
+        raise ConfigError("incident_types needs at least one type")
+    return tuple(out)
+
+
+def _int(raw, where: str, default: int, minimum: int) -> int:
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < minimum:
+        raise ConfigError(f"{where} must be a whole number of at least {minimum}")
+    return raw
+
+
+def parse_config(data) -> Config:
+    data = _mapping(data, "config")
+    unknown = set(data) - _TOP_KEYS
+    if unknown:
+        raise ConfigError(f"unknown top-level keys {sorted(unknown)}")
+
+    command = str(data.get("slash_command", "/ir"))
+    if not re.fullmatch(r"/[a-z0-9_-]{1,31}", command):
+        raise ConfigError("slash_command must be one lowercase word starting with /, e.g. /ir")
+
+    channel = _mapping(data.get("channel"), "channel")
+    tz = str(channel.get("timezone", "UTC"))
+    try:
+        ZoneInfo(tz)
+    except Exception as exc:
+        raise ConfigError(f"channel.timezone {tz!r} is not a known time zone") from exc
+
+    announce = data.get("announce_channel")
+    if announce and not _SLACK_CHANNEL_ID.match(str(announce)):
+        raise ConfigError("announce_channel must be a Slack channel ID (C...), not a name")
+
+    types = _types(data.get("incident_types"))
+    default_type = data.get("default_incident_type")
+    if default_type and slugify(str(default_type)) not in {t.slug for t in types}:
+        raise ConfigError(f"default_incident_type {default_type!r} is not one of incident_types")
+
+    zoom = _mapping(data.get("zoom"), "zoom")
+    return Config(
+        slash_command=command,
+        identifier_prefix=str(data.get("identifier_prefix", "IR")).strip() or "IR",
+        channel_prefix=str(channel.get("prefix", "ir")),
+        channel_date_format=str(channel.get("date_format", "%Y-%m-%d")),
+        private_channels=bool(channel.get("private", True)),
+        timezone=tz,
+        announce_channel=str(announce) if announce else None,
+        severities=_choices(data.get("severities"), "severities", DEFAULT_SEVERITIES),
+        statuses=_choices(data.get("statuses"), "statuses", DEFAULT_STATUSES),
+        roles=_choices(data.get("roles"), "roles", DEFAULT_ROLES),
+        incident_types=types,
+        default_incident_type=slugify(str(default_type)) if default_type else None,
+        default_next_update_minutes=_int(data.get("default_next_update_minutes"), "default_next_update_minutes", 60, 1),
+        reminder_minutes_before=_int(data.get("reminder_minutes_before"), "reminder_minutes_before", 0, 0),
+        pin_kickoff_message=bool(data.get("pin_kickoff_message", True)),
+        zoom=ZoomSettings(
+            enabled=bool(zoom.get("enabled", False)),
+            topic=str(zoom.get("topic", ZoomSettings.topic)),
+            user=str(zoom.get("user", ZoomSettings.user)),
+        ),
+        default_bookmarks=_links(data.get("default_bookmarks"), "default_bookmarks"),
+        webhooks=_webhooks(data.get("webhooks")),
+        api=_api(data.get("api")),
+    )
+
+
+def load_config(path: str) -> Config:
+    with open(path, encoding="utf-8") as fh:
+        return parse_config(yaml.safe_load(fh))

@@ -1,0 +1,29 @@
+services:
+  firstresponder:
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://firstresponder:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db/firstresponder
+    volumes:
+      - ./firstresponder.yaml:/config/firstresponder.yaml:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: firstresponder
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: firstresponder
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U firstresponder"]
+      interval: 5s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  pgdata:

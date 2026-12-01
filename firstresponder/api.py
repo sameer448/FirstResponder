@@ -1,0 +1,201 @@
+"""REST API, version 1. Every route except /healthz needs an API key:
+
+    Authorization: Bearer fr_...
+
+Read-only keys can call the GET routes; keys created with --write can also
+declare, update, add notes, assign roles and resolve. Interactive docs are
+served at /docs while the API is running."""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime, timezone
+from typing import Callable, Literal
+
+from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, Field
+
+from . import __version__
+from .apikeys import verify_key
+from .events import incident_dict, payload_from_stored
+from .forms import Declaration, Update
+from .service import IncidentError, IncidentService
+
+_SLACK_USER = re.compile(r"^[UW][A-Z0-9]{2,}$")
+
+
+class DeclareIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    summary: str = Field("", max_length=2000)
+    type: str
+    severity: str
+    current_status: str = Field("", max_length=2000)
+    next_steps: str = Field("", max_length=2000)
+    next_update_at: datetime
+    lead: str = Field(description="Slack user ID of the person who will lead the incident, e.g. U0123ABCD")
+
+
+class UpdateIn(BaseModel):
+    status: str | None = None
+    severity: str | None = None
+    current_status: str | None = Field(None, max_length=2000)
+    next_steps: str | None = Field(None, max_length=2000)
+    next_update_at: datetime
+
+
+class NoteIn(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+
+
+class ResolveIn(BaseModel):
+    resolution: str = Field("", max_length=4000)
+
+
+class RolesIn(BaseModel):
+    lead: str | None = None
+    roles: dict[str, str | None] = Field(default_factory=dict)
+
+
+def _aware(value: datetime) -> datetime:
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None = None) -> FastAPI:
+    config, repo = service.config, service.repo
+    clock = clock or (lambda: datetime.now(timezone.utc))
+    app = FastAPI(title="FirstResponder API", version=__version__)
+    bearer = HTTPBearer(auto_error=False)
+
+    def require(write: bool):
+        def check(creds: HTTPAuthorizationCredentials | None = Depends(bearer)):
+            key = verify_key(repo, creds.credentials if creds else None, now=clock())
+            if key is None:
+                raise HTTPException(401, "Missing, invalid or revoked API key",
+                                    headers={"WWW-Authenticate": "Bearer"})
+            if write and not key.can_write:
+                raise HTTPException(403, "This API key is read-only")
+            return key
+        return check
+
+    reader, writer = require(False), require(True)
+
+    def actor(key) -> str:
+        return f"api:{key.name}"
+
+    def load(incident_id: int):
+        inc = repo.get(incident_id)
+        if inc is None:
+            raise HTTPException(404, "No such incident")
+        return inc
+
+    def show(inc) -> dict:
+        return incident_dict(inc, config, repo.roles(inc.id))
+
+    def check_slug(kind: str, value: str | None, lookup) -> None:
+        if value is not None and lookup(value) is None:
+            raise HTTPException(422, f"Unknown {kind} {value!r}; see GET /api/v1/config")
+
+    def check_user(value: str | None, field: str) -> None:
+        if value is not None and not _SLACK_USER.match(value):
+            raise HTTPException(422, f"{field} must be a Slack user ID such as U0123ABCD")
+
+    def run(fn):
+        try:
+            return fn()
+        except IncidentError as exc:
+            raise HTTPException(409, str(exc))
+
+    @app.get("/healthz", include_in_schema=False)
+    def healthz():
+        return {"ok": True}
+
+    @app.get("/api/v1/config")
+    def get_config(key=Depends(reader)):
+        def choices(items):
+            return [{"slug": c.slug, "name": c.name} for c in items]
+        return {
+            "incident_types": [{"slug": t.slug, "name": t.name} for t in config.incident_types],
+            "severities": choices(config.severities),
+            "statuses": choices(config.statuses),
+            "roles": [{"slug": "lead", "name": "Incident Lead"}] + choices(config.roles),
+        }
+
+    @app.get("/api/v1/incidents")
+    def list_incidents(state: Literal["open", "resolved", "all"] = "all", limit: int = Query(50, ge=1, le=200),
+                       before_id: int | None = None, key=Depends(reader)):
+        rows = repo.list_incidents(state=state, limit=limit, before_id=before_id)
+        return {"incidents": [show(r) for r in rows],
+                "next_before_id": rows[-1].id if len(rows) == limit else None}
+
+    @app.get("/api/v1/incidents/{incident_id}")
+    def get_incident(incident_id: int, key=Depends(reader)):
+        return {"incident": show(load(incident_id))}
+
+    @app.get("/api/v1/incidents/{incident_id}/timeline")
+    def get_timeline(incident_id: int, key=Depends(reader)):
+        load(incident_id)
+        return {"timeline": [{"at": e.at.isoformat(), "kind": e.kind, "actor": e.actor, "text": e.text}
+                             for e in repo.events(incident_id)]}
+
+    @app.get("/api/v1/events")
+    def list_events(after: int = 0, limit: int = Query(100, ge=1, le=500), incident_id: int | None = None,
+                    key=Depends(reader)):
+        rows = repo.events_after(after, limit, incident_id)
+        return {"events": [payload_from_stored(e) for e in rows], "next_after": rows[-1].id if rows else after}
+
+    @app.post("/api/v1/incidents", status_code=201)
+    def declare(body: DeclareIn, key=Depends(writer)):
+        check_slug("type", body.type, config.incident_type)
+        check_slug("severity", body.severity, config.severity)
+        check_user(body.lead, "lead")
+        when = _aware(body.next_update_at)
+        if when <= clock():
+            raise HTTPException(422, "next_update_at must be in the future")
+        decl = Declaration(body.name.strip(), body.summary, body.type, body.severity, body.current_status,
+                           body.next_steps, when)
+        inc = run(lambda: service.declare(decl, body.lead, actor=actor(key)))
+        return {"incident": show(repo.get(inc.id))}
+
+    @app.post("/api/v1/incidents/{incident_id}/updates")
+    def post_update(incident_id: int, body: UpdateIn, key=Depends(writer)):
+        inc = load(incident_id)
+        check_slug("status", body.status, lambda s: next((c for c in config.statuses if c.slug == s), None))
+        check_slug("severity", body.severity, config.severity)
+        when = _aware(body.next_update_at)
+        if when <= clock():
+            raise HTTPException(422, "next_update_at must be in the future")
+        upd = Update(
+            body.status or inc.status_slug,
+            body.severity or inc.severity_slug,
+            inc.current_status if body.current_status is None else body.current_status,
+            inc.next_steps if body.next_steps is None else body.next_steps,
+            when,
+        )
+        return {"incident": show(run(lambda: service.post_update(incident_id, upd, actor(key))))}
+
+    @app.post("/api/v1/incidents/{incident_id}/notes", status_code=201)
+    def add_note(incident_id: int, body: NoteIn, key=Depends(writer)):
+        load(incident_id)
+        run(lambda: service.add_note(incident_id, body.text, actor(key)))
+        return {"ok": True}
+
+    @app.post("/api/v1/incidents/{incident_id}/roles")
+    def assign_roles(incident_id: int, body: RolesIn, key=Depends(writer)):
+        inc = load(incident_id)
+        check_user(body.lead, "lead")
+        for slug, user in body.roles.items():
+            if slug not in {r.slug for r in config.roles}:
+                raise HTTPException(422, f"Unknown role {slug!r}; see GET /api/v1/config")
+            check_user(user, f"roles.{slug}")
+        assignments = dict(repo.roles(incident_id))
+        assignments.update(body.roles)
+        assignments["lead"] = body.lead or inc.lead_id
+        return {"incident": show(run(lambda: service.assign_roles(incident_id, assignments, actor(key))))}
+
+    @app.post("/api/v1/incidents/{incident_id}/resolve")
+    def resolve(incident_id: int, body: ResolveIn, key=Depends(writer)):
+        load(incident_id)
+        return {"incident": show(run(lambda: service.resolve(incident_id, body.resolution, actor(key))))}
+
+    return app

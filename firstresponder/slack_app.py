@@ -1,0 +1,50 @@
+"""Wire FirstResponder into a Slack Bolt app."""
+
+from __future__ import annotations
+
+import logging
+import re
+from datetime import datetime, timezone
+
+from slack_bolt import App
+
+from . import forms
+from .commands import handle_button, handle_command, handle_submission
+from .config import Config
+from .service import IncidentService
+
+log = logging.getLogger(__name__)
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def build_app(*, bolt: App, config: Config, service: IncidentService) -> App:
+    @bolt.command(config.slash_command)
+    def on_command(ack, command, client, respond):
+        ack()
+        try:
+            handle_command(command, client=client, respond=respond, service=service, config=config, now=_now())
+        except Exception:
+            log.exception("%s failed", config.slash_command)
+            respond("Something went wrong. The details are in the FirstResponder log.")
+
+    @bolt.action(re.compile(r"^fr_btn_"))
+    def on_button(ack, body, action, client):
+        ack()
+        try:
+            handle_button(action["action_id"], action.get("value", ""), user_id=body["user"]["id"],
+                          channel_id=body["channel"]["id"], trigger_id=body["trigger_id"], client=client,
+                          service=service, config=config, now=_now())
+        except Exception:
+            log.exception("Button %s failed", action.get("action_id"))
+
+    for callback_id in (forms.DECLARE, forms.UPDATE, forms.RESOLVE, forms.ROLES, forms.NOTE):
+        @bolt.view(callback_id)
+        def on_submit(ack, body, view, client):
+            user_id = body["user"]["id"]
+            handle_submission(view["callback_id"], view, user_id, service=service, config=config, now=_now(),
+                              ack=ack, notify=lambda text: client.chat_postMessage(channel=user_id, text=text))
+
+    return bolt
