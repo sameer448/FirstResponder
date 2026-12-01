@@ -1,0 +1,18 @@
+# When customer data is affected, bring in privacy/legal guidance.
+id: customer-data-involved
+name: Customer data involved
+once_per_incident: true
+triggers: [incident.declared, incident.custom_field_changed]
+when:
+  rules:
+    - {field: incident.custom_fields.affected_systems, contains_any: [Customer data]}
+steps:
+  - action: slack.add_bookmark
+    title: Breach notification requirements
+    url: https://example.com/legal/breach-notification
+  - action: slack.post_message
+    text: >-
+      :scales: Customer data may be involved. Preserve evidence, do not contact customers
+      directly, and loop in Legal before any external communication.
+  - action: incident.add_note
+    text: "Customer data flagged; legal guidance posted."

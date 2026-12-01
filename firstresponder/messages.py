@@ -203,5 +203,6 @@ def help_text(command: str) -> str:
         f"`{command} note <text>`: add a note to the timeline",
         f"`{command} timeline`: show the timeline (only you see it)",
         f"`{command} resolve`: resolve the incident",
+        f"`{command} run [workflow]`: list or run the manual workflows",
         "The pinned message in each incident channel has buttons for the same actions.",
     ])

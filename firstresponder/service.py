@@ -79,7 +79,9 @@ class IncidentService:
         )
         ident = self.identifier(inc)
         self.repo.add_event(inc.id, "declared", actor, f"Declared {ident}: {decl.name}", now)
-        self._publish(events.DECLARED, inc, actor)
+        # incident.declared is published once setup is finished (below), so
+        # webhooks and workflows see the incident with its channel, bridge and
+        # kickoff message already in place.
 
         try:
             channel, name = self._create_channel(itype, decl.name, now)
@@ -88,6 +90,7 @@ class IncidentService:
             log.error("%s: could not create the channel: %s", ident, reason)
             self.repo.add_event(inc.id, "error", None, f"Could not create the Slack channel: {reason}", now)
             self._dm(user_id, f"{ident} was recorded, but its Slack channel could not be created ({reason}).")
+            self._publish(events.DECLARED, inc, actor)
             return inc
         inc = self.repo.update(inc.id, channel_id=channel, channel_name=name)
         self._publish(events.CHANNEL_CREATED, inc, actor, {"channel_id": channel, "channel_name": name})
@@ -104,6 +107,8 @@ class IncidentService:
         if notes:
             self._post(channel, messages.setup_notes(ident, notes))
         self._dm(user_id, f"{ident} is declared. Your incident channel is <#{channel}>.")
+        inc = self.repo.get(inc.id)
+        self._publish(events.DECLARED, inc, actor)
         return inc
 
     def _create_channel(self, itype: IncidentType, incident_name: str, now: datetime) -> tuple[str, str]:
@@ -365,6 +370,29 @@ class IncidentService:
                 slug: {"from": current.get(slug), "to": user} for slug, user in changed_roles.items()}})
         if lead != previous_lead:
             self._publish(events.LEAD_CHANGED, inc, actor, {"from": previous_lead, "to": lead})
+        return inc
+
+    def set_field(self, incident_id: int, slug: str, value, actor: str) -> Incident:
+        """Set one custom field outside the forms (used by workflows). None clears it."""
+        f = self.config.custom_field(slug)
+        if f is None:
+            raise IncidentError(f"There is no custom field called {slug!r}.")
+        inc = self.repo.get(incident_id)
+        if inc is None:
+            raise IncidentError("That incident no longer exists.")
+        try:
+            coerced = fields.coerce(f, value)
+        except fields.FieldError as exc:
+            raise IncidentError(f"{f.name} {exc}") from None
+        merged, diffs = self._apply_fields(inc, {slug: coerced})
+        if not diffs:
+            return inc
+        inc = self.repo.update(incident_id, custom_fields=merged)
+        _, old, new = diffs[0]
+        self.repo.add_event(incident_id, "field", actor, f"{f.name}: {fields.plain(old)} → {fields.plain(new)}",
+                            self.clock())
+        self._refresh_kickoff(inc)
+        self._publish_field_changes(inc, actor, diffs)
         return inc
 
     def roles(self, incident_id: int) -> dict[str, str]:

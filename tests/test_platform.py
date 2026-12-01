@@ -88,7 +88,7 @@ class EventTest(unittest.TestCase):
 
         types = [e["type"] for e in received]
         self.assertEqual(types, [
-            events.DECLARED, events.CHANNEL_CREATED,
+            events.CHANNEL_CREATED, events.DECLARED,  # declared once setup is complete
             events.UPDATED, events.STATUS_CHANGED, events.SEVERITY_CHANGED,
             events.UPDATED,
             events.ROLES_CHANGED, events.LEAD_CHANGED,
@@ -99,8 +99,10 @@ class EventTest(unittest.TestCase):
         self.assertEqual(received[5]["data"], {"update_number": 2, "changes": {}})
         self.assertEqual(by_type[events.ROLES_CHANGED]["data"]["changes"], {"comms": {"from": None, "to": "U0C"}})
         self.assertEqual(by_type[events.RESOLVED]["data"]["duration_seconds"], 3600)
-        self.assertIsNone(received[0]["incident"]["slack_channel"])  # snapshot taken before the channel existed
-        self.assertEqual(received[1]["incident"]["slack_channel"]["id"], "C0INCIDENT")
+        self.assertEqual(received[0]["data"]["channel_id"], "C0INCIDENT")
+        declared = received[1]["incident"]
+        self.assertEqual(declared["slack_channel"]["id"], "C0INCIDENT")  # declared carries the finished setup
+        self.assertIsNotNone(svc.repo.get(inc.id).kickoff_ts)
         self.assertEqual(received[-1]["incident"]["status"], {"slug": "resolved", "name": "Resolved"})
         self.assertEqual(len(svc.repo.events_after(0, 100)), 10)
         self.assertEqual([e.type for e in svc.repo.events_after(8, 100)], [events.NOTE_ADDED, events.RESOLVED])
@@ -120,7 +122,7 @@ class EventTest(unittest.TestCase):
         ])
         svc.declare(declaration(), "U0D")
         queued = sorted((d.event_id, d.webhook) for d in svc.repo.deliveries())
-        self.assertEqual(queued, [(1, "pager"), (1, "siem"), (2, "siem")])
+        self.assertEqual(queued, [(1, "siem"), (2, "pager"), (2, "siem")])  # 1 = channel_created, 2 = declared
 
 
 class FakeHTTP:

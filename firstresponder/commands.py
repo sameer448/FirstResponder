@@ -14,7 +14,7 @@ from .service import IncidentError, IncidentService
 
 log = logging.getLogger(__name__)
 
-IN_CHANNEL = {"update", "lead", "roles", "note", "timeline", "resolve"}
+IN_CHANNEL = {"update", "lead", "roles", "note", "timeline", "resolve", "run"}
 SUBCOMMANDS = IN_CHANNEL | {"new", "declare", "help"}
 _MENTION = re.compile(r"<@([UW][A-Z0-9]+)(?:\|[^>]*)?>")
 
@@ -30,7 +30,7 @@ def parse_command(text: str) -> tuple[str, str]:
 
 
 def handle_command(payload: dict, *, client, respond: Callable[[str], None], service: IncidentService,
-                   config: Config, now: datetime) -> None:
+                   config: Config, now: datetime, engine=None) -> None:
     sub, rest = parse_command(payload.get("text", ""))
     user, channel = payload["user_id"], payload.get("channel_id", "")
     cmd = config.slash_command
@@ -57,6 +57,8 @@ def handle_command(payload: dict, *, client, respond: Callable[[str], None], ser
                 return
             service.add_note(inc.id, rest, user)
             respond("Added to the timeline.")
+        elif sub == "run":
+            respond(_run_workflow(engine, inc, rest, user, cmd))
         elif not inc.is_open:
             respond(f"{service.identifier(inc)} is already resolved.")
         elif sub in ("update", "resolve", "roles"):
@@ -69,6 +71,18 @@ def handle_command(payload: dict, *, client, respond: Callable[[str], None], ser
             service.set_lead(inc.id, match.group(1) if match else user, user)
     except IncidentError as exc:
         respond(str(exc))
+
+
+def _run_workflow(engine, inc, name: str, user: str, cmd: str) -> str:
+    """'/ir run' lists the manual workflows; '/ir run <id>' runs one on this incident."""
+    manual = engine.manual_workflows() if engine else []
+    if not name:
+        if not manual:
+            return "No manual workflows are set up. Add one with `triggers: [manual]` in the workflows folder."
+        lines = [f"Run one with `{cmd} run <id>`:"]
+        lines += [f"• `{w.id}`: {messages.escape(w.name)}" for w in manual]
+        return "\n".join(lines)
+    return engine.run_manual(name.split()[0], inc.id, user)
 
 
 def _form_for(kind: str, inc, service: IncidentService, config: Config, now: datetime) -> dict:

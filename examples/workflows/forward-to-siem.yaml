@@ -1,0 +1,19 @@
+# Send every declared or resolved incident to another system over HTTPS.
+# Set SIEM_TOKEN in .env, then change enabled to true.
+id: forward-to-siem
+name: Forward incidents to the SIEM
+enabled: false
+triggers: [incident.declared, incident.resolved]
+steps:
+  - action: http.request
+    method: POST
+    url: https://siem.example.com/api/incidents
+    headers_from_env: {Authorization: SIEM_TOKEN}
+    json:
+      id: "{{ incident.identifier }}"
+      event: "{{ event.type }}"
+      title: "{{ incident.name }}"
+      severity: "{{ incident.severity.slug }}"
+      type: "{{ incident.type.slug }}"
+    timeout: 10
+    continue_on_error: true

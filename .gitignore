@@ -6,3 +6,5 @@ __pycache__/
 *.bak
 *.log
 firstresponder.yaml
+# your own workflows live next to your config; examples are in examples/workflows
+/workflows/

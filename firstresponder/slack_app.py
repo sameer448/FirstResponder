@@ -20,12 +20,13 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def build_app(*, bolt: App, config: Config, service: IncidentService) -> App:
+def build_app(*, bolt: App, config: Config, service: IncidentService, engine=None) -> App:
     @bolt.command(config.slash_command)
     def on_command(ack, command, client, respond):
         ack()
         try:
-            handle_command(command, client=client, respond=respond, service=service, config=config, now=_now())
+            handle_command(command, client=client, respond=respond, service=service, config=config, now=_now(),
+                           engine=engine)
         except Exception:
             log.exception("%s failed", config.slash_command)
             respond("Something went wrong. The details are in the FirstResponder log.")
