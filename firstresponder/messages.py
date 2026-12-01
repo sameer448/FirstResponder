@@ -99,7 +99,7 @@ def incident_buttons(incident_id: int) -> dict:
 
 def kickoff_message(*, incident_id, identifier, name, type_name, severity_name, status_name, lead_id,
                     declared_by, summary, current_status, next_steps, next_update, zoom_url, command,
-                    roles=(), resolved_after: str | None = None) -> tuple[str, list[dict]]:
+                    roles=(), resolved_after: str | None = None, details=()) -> tuple[str, list[dict]]:
     """The pinned message at the top of the incident channel. It is edited in
     place after every update and role change, so it always shows the current state."""
     title = f"{identifier}: {name}"
@@ -117,6 +117,9 @@ def kickoff_message(*, incident_id, identifier, name, type_name, severity_name, 
         _bullet_section("Current status", current_status),
         _bullet_section("Next steps", next_steps),
     ]
+    if details:
+        # names come from config; values are already escaped/formatted by fields.display
+        blocks.append(_section("*Details*\n" + "\n".join(f"• *{escape(n)}:* {v}" for n, v in details)))
     if resolved_after is None:
         blocks.append(_next_update(next_update))
     if zoom_url:

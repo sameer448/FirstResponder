@@ -73,14 +73,37 @@ def handle_command(payload: dict, *, client, respond: Callable[[str], None], ser
 
 def _form_for(kind: str, inc, service: IncidentService, config: Config, now: datetime) -> dict:
     if kind == "update":
-        default = inc.next_update_at if inc.next_update_at and inc.next_update_at > now else \
-            now + timedelta(minutes=config.default_next_update_minutes)
-        return forms.build_update(config, inc, next_update_default=default)
+        return forms.build_update(config, inc, next_update_default=_next_default(inc, config, now))
     if kind == "roles":
         return forms.build_roles(config, inc, service.roles(inc.id))
     if kind == "note":
         return forms.build_note(inc)
-    return forms.build_resolve(inc)
+    return forms.build_resolve(config, inc)
+
+
+def handle_form_change(view: dict, *, client, service: IncidentService, config: Config, now: datetime) -> None:
+    """Type or severity changed on an open form: re-render it so conditional
+    custom fields appear or disappear. Slack keeps what was already typed."""
+    values = view.get("state", {}).get("values", {})
+    if view.get("callback_id") == forms.DECLARE:
+        new = forms.build_declare(config, type_slug=forms.selected(values, forms.B_TYPE),
+                                  severity_slug=forms.selected(values, forms.B_SEVERITY),
+                                  next_update_default=now + timedelta(minutes=config.default_next_update_minutes))
+    elif view.get("callback_id") == forms.UPDATE:
+        inc = service.repo.get(int(view["private_metadata"]))
+        if inc is None:
+            return
+        new = forms.build_update(config, inc, next_update_default=_next_default(inc, config, now),
+                                 severity_slug=forms.selected(values, forms.B_SEVERITY))
+    else:
+        return
+    client.views_update(view_id=view["id"], hash=view.get("hash"), view=new)
+
+
+def _next_default(inc, config: Config, now: datetime) -> datetime:
+    if inc.next_update_at and inc.next_update_at > now:
+        return inc.next_update_at
+    return now + timedelta(minutes=config.default_next_update_minutes)
 
 
 BUTTONS = {
@@ -125,16 +148,24 @@ def handle_submission(callback_id: str, view: dict, user_id: str, *, service: In
                 return
             ack()
             service.declare(decl, user_id)
-        elif callback_id == forms.UPDATE:
-            upd, errors = forms.parse_update(values, config, now)
+        elif callback_id in (forms.UPDATE, forms.RESOLVE):
+            inc = service.repo.get(int(view["private_metadata"]))
+            if inc is None:
+                ack()
+                notify("That incident no longer exists.")
+                return
+            if callback_id == forms.UPDATE:
+                upd, errors = forms.parse_update(values, config, now, inc)
+            else:
+                resolution, changes, errors = forms.parse_resolve(values, config, inc)
             if errors:
                 ack(response_action="errors", errors=errors)
                 return
             ack()
-            service.post_update(int(view["private_metadata"]), upd, user_id)
-        elif callback_id == forms.RESOLVE:
-            ack()
-            service.resolve(int(view["private_metadata"]), forms.parse_resolve(values), user_id)
+            if callback_id == forms.UPDATE:
+                service.post_update(inc.id, upd, user_id)
+            else:
+                service.resolve(inc.id, resolution, user_id, changes)
         elif callback_id == forms.ROLES:
             roles, errors = forms.parse_roles(values, config)
             if errors:

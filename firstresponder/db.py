@@ -35,6 +35,7 @@ class Incident(Base):
     kickoff_ts: Mapped[str | None] = mapped_column(String(32), nullable=True)
     update_count: Mapped[int] = mapped_column(Integer, default=0)
     resolution: Mapped[str] = mapped_column(Text, default="")
+    custom_fields: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 

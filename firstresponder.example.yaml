@@ -46,6 +46,40 @@ default_bookmarks:
   - title: Incident Response Plan
     url: https://example.com/security/incident-response-plan
 
+# Custom fields (see README "Custom fields"). Types: text, textarea, number,
+# checkbox, date, datetime, select, multi_select, user, multi_user.
+# forms: where the field appears (declare, update, resolve; default declare + update).
+# required: true (on every form it is on) or a list of forms.
+# show_when: only for these incident types and/or severities.
+custom_fields:
+  - slug: affected_systems
+    name: Affected systems
+    type: multi_select
+    options: [Email, VPN, Identity provider, Endpoints, Cloud, Customer data]
+    required: [declare]
+  - slug: customer_impact
+    name: Customer impact
+    type: checkbox
+  - slug: attack_vector
+    name: Attack vector
+    type: select
+    options: [Phishing, Malware, Credential stuffing, Insider, Vulnerability exploit, Unknown]
+    show_when: {incident_types: [security, phishing, data_breach]}
+  - slug: records_exposed
+    name: Records exposed (estimate)
+    type: number
+    show_when: {incident_types: [data_breach]}
+  - slug: regulator_notified
+    name: Regulator notified
+    type: checkbox
+    forms: [update, resolve]
+    show_when: {incident_types: [data_breach], severities: [sev1, sev2]}
+  - slug: root_cause
+    name: Root cause
+    type: textarea
+    forms: [resolve]
+    required: true
+
 # REST API (see README). Keep host 127.0.0.1 unless a reverse proxy with TLS sits in front.
 api:
   enabled: false

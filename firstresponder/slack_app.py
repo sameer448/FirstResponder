@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from slack_bolt import App
 
 from . import forms
-from .commands import handle_button, handle_command, handle_submission
+from .commands import handle_button, handle_command, handle_form_change, handle_submission
 from .config import Config
 from .service import IncidentService
 
@@ -39,6 +39,17 @@ def build_app(*, bolt: App, config: Config, service: IncidentService) -> App:
                           service=service, config=config, now=_now())
         except Exception:
             log.exception("Button %s failed", action.get("action_id"))
+
+    # Type or severity changed inside an open form (only wired up when some
+    # custom field depends on them): re-render the form.
+    for block_id in (forms.B_TYPE, forms.B_SEVERITY):
+        @bolt.action({"block_id": block_id, "action_id": forms.ACTION})
+        def on_form_change(ack, body, client):
+            ack()
+            try:
+                handle_form_change(body["view"], client=client, service=service, config=config, now=_now())
+            except Exception:
+                log.exception("Could not re-render the form")
 
     for callback_id in (forms.DECLARE, forms.UPDATE, forms.RESOLVE, forms.ROLES, forms.NOTE):
         @bolt.view(callback_id)

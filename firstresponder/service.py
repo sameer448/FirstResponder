@@ -13,7 +13,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
-from . import events, messages
+from . import events, fields, messages
 from .config import RESOLVED, Config, IncidentType, Link
 from .db import Incident, Repository
 from .forms import Declaration, Update
@@ -75,7 +75,7 @@ class IncidentService:
             name=decl.name, summary=decl.summary, type_slug=itype.slug, severity_slug=decl.severity_slug,
             status_slug=self.config.statuses[0].slug, declared_by=user_id, lead_id=user_id,
             current_status=decl.current_status, next_steps=decl.next_steps, next_update_at=decl.next_update,
-            update_count=0, resolution="", created_at=now,
+            update_count=0, resolution="", created_at=now, custom_fields=dict(decl.custom_fields),
         )
         ident = self.identifier(inc)
         self.repo.add_event(inc.id, "declared", actor, f"Declared {ident}: {decl.name}", now)
@@ -200,7 +200,27 @@ class IncidentService:
             next_update=inc.next_update_at, zoom_url=inc.zoom_url, command=self.config.slash_command,
             roles=[(r.name, assigned.get(r.slug)) for r in self.config.roles],
             resolved_after=messages.duration(inc.resolved_at - inc.created_at) if inc.resolved_at else None,
+            details=self._details(inc),
         )
+
+    def _details(self, inc: Incident) -> list[tuple[str, str]]:
+        values = inc.custom_fields or {}
+        return [
+            (f.name, fields.display(f, values[f.slug], escape=messages.escape, mention=messages.mention,
+                                    slack_date=messages.slack_date))
+            for f in self.config.custom_fields
+            if f.show_on_pinned_message and values.get(f.slug) not in (None, "", [])
+        ]
+
+    def _apply_fields(self, before: Incident, changes: dict) -> tuple[dict, list[tuple]]:
+        """Merge field changes; returns (new values, [(field, old, new), ...])."""
+        merged = fields.apply(before.custom_fields or {}, changes or {})
+        return merged, fields.diff(self.config.custom_fields, before.custom_fields or {}, merged)
+
+    def _publish_field_changes(self, inc: Incident, actor: str, diffs: list[tuple]) -> None:
+        for f, old, new in diffs:
+            self._publish(events.CUSTOM_FIELD_CHANGED, inc, actor,
+                          {"field": f.slug, "name": f.name, "from": old, "to": new})
 
     def _refresh_kickoff(self, inc: Incident) -> None:
         """Edit the pinned message so it shows the incident as it is now."""
@@ -257,10 +277,12 @@ class IncidentService:
             changes.append(f"Status: {self._status_name(before)} → {self._name(self.config.status, upd.status_slug)}")
         if upd.severity_slug != before.severity_slug:
             changes.append(f"Severity: {self._severity_name(before)} → {self._name(self.config.severity, upd.severity_slug)}")
+        merged, field_diffs = self._apply_fields(before, upd.custom_fields)
+        changes += [f"{f.name}: {fields.plain(old)} → {fields.plain(new)}" for f, old, new in field_diffs]
         inc = self.repo.update(
             incident_id, status_slug=upd.status_slug, severity_slug=upd.severity_slug,
             current_status=upd.current_status, next_steps=upd.next_steps, next_update_at=upd.next_update,
-            update_count=before.update_count + 1,
+            update_count=before.update_count + 1, custom_fields=merged,
         )
         text, blocks = messages.update_message(
             identifier=self.identifier(inc), number=inc.update_count, actor=actor, changes=changes,
@@ -280,11 +302,14 @@ class IncidentService:
             changed["status"] = {"from": before.status_slug, "to": inc.status_slug}
         if before.severity_slug != inc.severity_slug:
             changed["severity"] = {"from": before.severity_slug, "to": inc.severity_slug}
+        if field_diffs:
+            changed["custom_fields"] = {f.slug: {"from": old, "to": new} for f, old, new in field_diffs}
         self._publish(events.UPDATED, inc, actor, {"update_number": inc.update_count, "changes": changed})
         if "status" in changed:
             self._publish(events.STATUS_CHANGED, inc, actor, changed["status"])
         if "severity" in changed:
             self._publish(events.SEVERITY_CHANGED, inc, actor, changed["severity"])
+        self._publish_field_changes(inc, actor, field_diffs)
         return inc
 
     def set_lead(self, incident_id: int, lead_id: str, actor: str) -> Incident:
@@ -351,12 +376,15 @@ class IncidentService:
         self.repo.add_event(incident_id, "note", actor, text, self.clock())
         self._publish(events.NOTE_ADDED, inc, actor, {"text": text})
 
-    def resolve(self, incident_id: int, resolution: str, actor: str) -> Incident:
+    def resolve(self, incident_id: int, resolution: str, actor: str, custom_fields: dict | None = None) -> Incident:
+        """custom_fields: changes from the resolve form (slug -> value, None clears)."""
         now = self.clock()
         inc = self._open(incident_id)
         self._cancel_reminder(inc)
+        merged, field_diffs = self._apply_fields(inc, custom_fields)
         inc = self.repo.update(incident_id, status_slug=RESOLVED.slug, resolved_at=now, resolution=resolution,
-                               reminder_id=None)
+                               reminder_id=None, custom_fields=merged)
+        self._publish_field_changes(inc, actor, field_diffs)
         took = now - inc.created_at
         text, blocks = messages.resolve_message(identifier=self.identifier(inc), actor=actor, took=took,
                                                 resolution=resolution)

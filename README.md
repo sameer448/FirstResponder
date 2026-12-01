@@ -69,6 +69,52 @@ needs no public URL, tunnel or open port.
 
 Incident data is stored in SQLite (`firstresponder.db`) by default.
 
+## Custom fields
+
+Define your own fields in `firstresponder.yaml`. FirstResponder adds them to
+the Slack forms, shows them on the pinned message, and includes them in the
+API, webhooks and timeline.
+
+```yaml
+custom_fields:
+  - slug: attack_vector             # used in the API and webhooks; never change it once in use
+    name: Attack vector             # what people see
+    type: select
+    options: [Phishing, Malware, Insider, Unknown]
+    forms: [declare, update]        # declare | update | resolve (default: declare, update)
+    required: [declare]             # true = required everywhere it appears
+    show_when:                      # optional: only for these types / severities
+      incident_types: [security, phishing]
+      severities: [sev1, sev2]
+    description: Best guess is fine # hint under the field
+    show_on_pinned_message: true    # default true
+```
+
+| Type | Slack control | Stored as |
+|---|---|---|
+| `text`, `textarea` | Text box (one line / several) | text |
+| `number` | Number box | number |
+| `checkbox` | Yes tick box | true / false |
+| `date`, `datetime` | Date / date-and-time picker | `2026-12-02` / `2026-12-02T15:00:00Z` |
+| `select`, `multi_select` | Dropdown (one / several) | option text / list |
+| `user`, `multi_user` | People picker (one / several) | Slack user ID(s) |
+
+- **Conditional fields.** A field with `show_when` appears only for those
+  incident types or severities. When a responder changes the type or
+  severity on an open form, the form redraws and keeps what was already
+  typed. A hidden field is never required, and any value left in it is
+  discarded.
+- **Updates.** The update form starts with the current values. Changes are
+  listed in the update message (`Users affected: 12 → 40`) and published as
+  `incident.custom_field_changed` events.
+- **Resolve form.** Fields can be required here only, e.g. a root cause.
+- **API.** `GET /api/v1/config` lists the field definitions. Declare, update
+  and resolve accept `"custom_fields": {"slug": value}`. On update, `null`
+  clears a field and fields you leave out keep their values.
+
+Option text is stored as typed, so renaming an option does not change
+incidents that already have the old text.
+
 ## REST API
 
 Turn it on in `firstresponder.yaml` (`api: {enabled: true}`), restart, and create a key:
@@ -105,7 +151,8 @@ Every change to an incident is recorded as an event:
 
 `incident.declared` · `incident.channel_created` · `incident.updated` ·
 `incident.status_changed` · `incident.severity_changed` · `incident.lead_changed` ·
-`incident.roles_changed` · `incident.note_added` · `incident.resolved`
+`incident.roles_changed` · `incident.note_added` · `incident.custom_field_changed` ·
+`incident.resolved`
 
 Webhooks listed in `firstresponder.yaml` receive these events as JSON POSTs:
 
@@ -155,7 +202,7 @@ Copy `.env.example` to `.env`, add `POSTGRES_PASSWORD`, then run
 - [x] Declare, private channel, invites by type, bookmarks, Zoom, kickoff, reminders
 - [x] Updates, roles, notes, timeline, resolve; buttons on the pinned message
 - [x] Phase 1: event log, signed webhooks, REST API with keys, database migrations
-- [ ] Phase 2: custom fields and forms
+- [x] Phase 2: custom fields and forms (10 field types, required and conditional fields)
 - [ ] Phase 3: workflows as YAML (triggers, conditions, actions)
 - [ ] Workflow rules (on declare or severity change: page, post, create a ticket)
 - [ ] Postmortem draft from the timeline, follow-up action items
