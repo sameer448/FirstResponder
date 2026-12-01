@@ -251,6 +251,125 @@ class ServiceTest(unittest.TestCase):
         self.assertIn("cf_attack_vector", [b["block_id"] for b in self.s.called("views_update")[-1]["view"]["blocks"]])
 
 
+DYNAMIC = FIELDS + [
+    {"slug": "phishing_sender", "name": "Phishing sender", "type": "text", "required": ["declare"],
+     "show_when": {"fields": {"attack_vector": "Phishing"}}},
+    {"slug": "customers_affected", "name": "Customers affected", "type": "number",
+     "show_when": {"fields": {"customer_impact": True}}},
+    {"slug": "sender_blocked", "name": "Sender blocked", "type": "checkbox",
+     "show_when": {"fields": {"attack_vector": ["Phishing"]}}},
+    {"slug": "block_ticket", "name": "Block ticket", "type": "text",
+     "show_when": {"fields": {"sender_blocked": True}}},
+]
+DYNAMIC_CONFIG = {**CONFIG, "custom_fields": DYNAMIC}
+
+
+def slugs(view):
+    return [b["block_id"] for b in view["blocks"] if b["block_id"].startswith("cf_")]
+
+
+class DynamicFieldsTest(unittest.TestCase):
+    def setUp(self):
+        self.config = parse_config(DYNAMIC_CONFIG)
+        self.defs = self.config.custom_fields
+
+    def test_config_rules(self):
+        self.assertEqual(self.config.custom_field("phishing_sender").when_fields, (("attack_vector", ("Phishing",)),))
+        self.assertEqual(self.config.custom_field("customers_affected").when_fields, (("customer_impact", (True,)),))
+        later = {"slug": "early", "name": "Early", "type": "text", "show_when": {"fields": {"late": "x"}}}
+        for bad in (
+            [later, {"slug": "late", "name": "Late", "type": "select", "options": ["x"]}],  # controller defined after
+            [{"slug": "t", "name": "T", "type": "text"},
+             {"slug": "d", "name": "D", "type": "text", "show_when": {"fields": {"t": "x"}}}],  # text can't control
+            [{"slug": "s", "name": "S", "type": "select", "options": ["a"]},
+             {"slug": "d", "name": "D", "type": "text", "show_when": {"fields": {"s": "b"}}}],  # not an option
+            [{"slug": "c", "name": "C", "type": "checkbox"},
+             {"slug": "d", "name": "D", "type": "text", "show_when": {"fields": {"c": "yes"}}}],  # not a boolean
+            [{"slug": "c", "name": "C", "type": "checkbox", "forms": ["update"]},
+             {"slug": "d", "name": "D", "type": "text", "show_when": {"fields": {"c": True}}}],  # declare needs controller on declare
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ConfigError):
+                parse_config({**CONFIG, "custom_fields": bad})
+
+    def test_active_fields_follow_answers_and_chains(self):
+        def active(values, sev="sev1"):
+            return {f.slug for f in fields.active_fields(self.defs, "security", sev, values)}
+
+        self.assertNotIn("phishing_sender", active({"attack_vector": "Malware"}))
+        self.assertTrue({"phishing_sender", "sender_blocked"} <= active({"attack_vector": "Phishing"}))
+        self.assertIn("block_ticket", active({"attack_vector": "Phishing", "sender_blocked": True}))
+        # chain: block_ticket depends on sender_blocked, which depends on attack_vector
+        self.assertNotIn("block_ticket", active({"attack_vector": "Malware", "sender_blocked": True}))
+        # attack_vector itself is hidden at sev3, so everything under it is too
+        self.assertNotIn("phishing_sender", active({"attack_vector": "Phishing"}, sev="sev3"))
+        self.assertIn("customers_affected", active({"customer_impact": True}))
+        self.assertNotIn("customers_affected", active({}))
+
+    def test_forms_show_dependents_and_mark_controllers(self):
+        view = forms.build_declare(self.config, type_slug="security", severity_slug="sev1", next_update_default=NOW)
+        self.assertNotIn("cf_phishing_sender", slugs(view))
+        blocks = {b["block_id"]: b for b in view["blocks"]}
+        self.assertTrue(blocks["cf_attack_vector"].get("dispatch_action"))
+        self.assertTrue(blocks["cf_customer_impact"].get("dispatch_action"))
+        self.assertNotIn("dispatch_action", blocks["cf_users_affected"])
+        view = forms.build_declare(self.config, type_slug="security", severity_slug="sev1", next_update_default=NOW,
+                                   answers={"attack_vector": "Phishing", "customer_impact": True})
+        shown = {b["block_id"]: b for b in view["blocks"]}
+        self.assertFalse(shown["cf_phishing_sender"]["optional"])
+        self.assertIn("cf_customers_affected", shown)
+
+    def test_validation_uses_the_answers_just_given(self):
+        base = {"affected_systems": ["Email"]}
+        _, errors = fields.validate(self.defs, "declare", "security", "sev1", {**base, "attack_vector": "Phishing"})
+        self.assertEqual(errors, {"phishing_sender": "Phishing sender is required"})
+        changes, errors = fields.validate(self.defs, "declare", "security", "sev1",
+                                          {**base, "attack_vector": "Phishing", "phishing_sender": "a@evil.example"})
+        self.assertEqual((errors, changes["phishing_sender"]), ({}, "a@evil.example"))
+        _, errors = fields.validate(self.defs, "declare", "security", "sev1",
+                                    {**base, "attack_vector": "Malware", "phishing_sender": "a@evil.example"})
+        self.assertIn("show_when conditions are not met", errors["phishing_sender"])
+
+    def test_slack_ignores_answers_left_in_fields_that_were_hidden(self):
+        state = declare_state(cf_attack_vector={"selected_option": {"value": "Malware"}},
+                              cf_phishing_sender={"value": "stale@evil.example"})
+        decl, errors = forms.parse_declare(state, self.config, NOW)
+        self.assertEqual(errors, {})
+        self.assertNotIn("phishing_sender", decl.custom_fields)
+
+    def test_changing_a_controller_redraws_the_declare_form(self):
+        svc, _ = make(DYNAMIC_CONFIG)
+        view = forms.build_declare(self.config, type_slug="security", severity_slug="sev1", next_update_default=NOW)
+        view.update(id="V3", hash="h3", state={"values": declare_state(
+            cf_attack_vector={"selected_option": {"value": "Phishing"}})})
+        handle_form_change(view, client=svc.slack, service=svc, config=self.config, now=NOW)
+        self.assertIn("cf_phishing_sender", slugs(svc.slack.called("views_update")[-1]["view"]))
+
+    def test_update_form_redraws_from_stored_and_new_answers(self):
+        svc, _ = make(DYNAMIC_CONFIG)
+        decl, errors = forms.parse_declare(declare_state(cf_customer_impact={"selected_options": []},
+                                                         cf_attack_vector={"selected_option": {"value": "Malware"}}),
+                                           svc.config, NOW)
+        inc = svc.declare(decl, "U0D")
+        view = forms.build_update(svc.config, inc, next_update_default=NOW + timedelta(hours=1))
+        self.assertNotIn("cf_customers_affected", slugs(view))
+        view.update(id="V4", hash="h4", state={"values": state_for({
+            forms.B_SEVERITY: {"selected_option": {"value": "sev1"}},
+            "cf_customer_impact": {"selected_options": [{"value": "yes"}]}})})
+        handle_form_change(view, client=svc.slack, service=svc, config=svc.config, now=NOW)
+        self.assertIn("cf_customers_affected", slugs(svc.slack.called("views_update")[-1]["view"]))
+
+    def test_pinned_message_hides_values_whose_conditions_no_longer_hold(self):
+        svc, _ = make(DYNAMIC_CONFIG)
+        decl, _ = forms.parse_declare(declare_state(cf_attack_vector={"selected_option": {"value": "Phishing"}},
+                                                    cf_phishing_sender={"value": "x@evil.example"}), svc.config, NOW)
+        inc = svc.declare(decl, "U0D")
+        self.assertIn("x@evil.example", str(svc.slack.posts_to("C0INCIDENT")[0]["blocks"]))
+        svc.post_update(inc.id, Update("contained", "sev4", "", "", NOW + timedelta(hours=1)), "U0D")
+        pinned = str(svc.slack.called("chat_update")[-1]["blocks"])
+        self.assertNotIn("x@evil.example", pinned)  # attack vector (and so the sender) no longer applies at sev4
+        self.assertEqual(svc.repo.get(inc.id).custom_fields["phishing_sender"], "x@evil.example")  # but it is kept
+
+
 class ApiFieldsTest(unittest.TestCase):
     def setUp(self):
         self.svc, self.clock, _ = service_with_fields()

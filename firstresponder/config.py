@@ -150,6 +150,39 @@ _FIELD_SLUG = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
 MAX_CUSTOM_FIELDS = 30
 
 
+def _field_conditions(raw, where: str, earlier: dict, forms: tuple) -> tuple:
+    """show_when.fields: {controller_slug: value or [values]}. A controller must be
+    a select, multi_select or checkbox defined above this field, so conditions
+    can never loop. A field on the declare form can only depend on fields that
+    are also on the declare form (nothing else has a value yet)."""
+    from .fields import CONTROLLER_TYPES
+
+    out = []
+    for slug, accepted in _mapping(raw, f"{where}.show_when.fields").items():
+        ctrl = earlier.get(slug)
+        if ctrl is None:
+            raise ConfigError(f"{where}.show_when.fields.{slug}: must name a custom field defined above this one")
+        if ctrl.type not in CONTROLLER_TYPES:
+            raise ConfigError(f"{where}.show_when.fields.{slug}: only select, multi_select and checkbox fields "
+                              "can control other fields")
+        if "declare" in forms and "declare" not in ctrl.forms:
+            raise ConfigError(f"{where}.show_when.fields.{slug}: this field is on the declare form, so {slug} "
+                              "must be on the declare form too")
+        values = tuple(accepted if isinstance(accepted, list) else [accepted])
+        if not values:
+            raise ConfigError(f"{where}.show_when.fields.{slug}: list at least one value")
+        if ctrl.type == "checkbox":
+            if any(not isinstance(v, bool) for v in values):
+                raise ConfigError(f"{where}.show_when.fields.{slug}: use true or false for a checkbox")
+        else:
+            values = tuple(str(v) for v in values)
+            unknown = [v for v in values if v not in ctrl.options]
+            if unknown:
+                raise ConfigError(f"{where}.show_when.fields.{slug}: {unknown} are not options of {slug}")
+        out.append((slug, values))
+    return tuple(out)
+
+
 def _custom_fields(raw, types, severities) -> tuple:
     from .fields import CHOICE_TYPES, FIELD_TYPES, FORMS, FieldDef
 
@@ -196,8 +229,9 @@ def _custom_fields(raw, types, severities) -> tuple:
             raise ConfigError(f"{where}: only select and multi_select fields take options")
 
         show_when = _mapping(item.get("show_when"), f"{where}.show_when")
-        if set(show_when) - {"incident_types", "severities"}:
-            raise ConfigError(f"{where}.show_when can only use incident_types and severities")
+        if set(show_when) - {"incident_types", "severities", "fields"}:
+            raise ConfigError(f"{where}.show_when can only use incident_types, severities and fields")
+        when_fields = _field_conditions(show_when.get("fields"), where, {f.slug: f for f in out}, forms)
         when_types = tuple(slugify(str(t)) for t in _list(show_when.get("incident_types"), f"{where}.show_when"))
         when_sevs = tuple(slugify(str(s)) for s in _list(show_when.get("severities"), f"{where}.show_when"))
         if set(when_types) - type_slugs:
@@ -208,7 +242,8 @@ def _custom_fields(raw, types, severities) -> tuple:
         out.append(FieldDef(
             slug=slug, name=name, type=ftype, forms=forms, required_on=required_on, options=options,
             description=str(item.get("description") or "").strip(), incident_types=when_types,
-            severities=when_sevs, show_on_pinned_message=bool(item.get("show_on_pinned_message", True)),
+            severities=when_sevs, when_fields=when_fields,
+            show_on_pinned_message=bool(item.get("show_on_pinned_message", True)),
         ))
     if len({f.slug for f in out}) != len(out):
         raise ConfigError("custom_fields has two fields with the same slug")

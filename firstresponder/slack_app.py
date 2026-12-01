@@ -40,9 +40,10 @@ def build_app(*, bolt: App, config: Config, service: IncidentService) -> App:
         except Exception:
             log.exception("Button %s failed", action.get("action_id"))
 
-    # Type or severity changed inside an open form (only wired up when some
-    # custom field depends on them): re-render the form.
-    for block_id in (forms.B_TYPE, forms.B_SEVERITY):
+    # Type, severity or a controlling custom field changed inside an open form
+    # (only those inputs dispatch, and only when some field depends on them):
+    # re-render the form so dependent fields appear or disappear.
+    for block_id in (forms.B_TYPE, forms.B_SEVERITY, re.compile(r"^cf_")):
         @bolt.action({"block_id": block_id, "action_id": forms.ACTION})
         def on_form_change(ack, body, client):
             ack()

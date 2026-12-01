@@ -50,7 +50,8 @@ default_bookmarks:
 # checkbox, date, datetime, select, multi_select, user, multi_user.
 # forms: where the field appears (declare, update, resolve; default declare + update).
 # required: true (on every form it is on) or a list of forms.
-# show_when: only for these incident types and/or severities.
+# show_when: only for these incident types and/or severities, and/or only when
+#   an earlier select/multi_select/checkbox field has a given answer (fields: {...}).
 custom_fields:
   - slug: affected_systems
     name: Affected systems
@@ -65,6 +66,15 @@ custom_fields:
     type: select
     options: [Phishing, Malware, Credential stuffing, Insider, Vulnerability exploit, Unknown]
     show_when: {incident_types: [security, phishing, data_breach]}
+  - slug: phishing_sender
+    name: Phishing sender address
+    type: text
+    required: [declare]
+    show_when: {fields: {attack_vector: Phishing}}
+  - slug: customers_affected
+    name: Customers affected
+    type: number
+    show_when: {fields: {customer_impact: true}}
   - slug: records_exposed
     name: Records exposed (estimate)
     type: number

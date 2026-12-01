@@ -205,10 +205,11 @@ class IncidentService:
 
     def _details(self, inc: Incident) -> list[tuple[str, str]]:
         values = inc.custom_fields or {}
+        active = fields.active_fields(self.config.custom_fields, inc.type_slug, inc.severity_slug, values)
         return [
             (f.name, fields.display(f, values[f.slug], escape=messages.escape, mention=messages.mention,
                                     slack_date=messages.slack_date))
-            for f in self.config.custom_fields
+            for f in active
             if f.show_on_pinned_message and values.get(f.slug) not in (None, "", [])
         ]
 

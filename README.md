@@ -104,6 +104,30 @@ custom_fields:
   severity on an open form, the form redraws and keeps what was already
   typed. A hidden field is never required, and any value left in it is
   discarded.
+- **Dynamic fields.** `show_when.fields` makes a field depend on the answer
+  to another field. Changing that answer redraws the form at once:
+
+  ```yaml
+    - slug: phishing_sender
+      name: Phishing sender address
+      type: text
+      required: [declare]                      # required only when it is showing
+      show_when:
+        fields: {attack_vector: Phishing}      # or a list: [Phishing, Malware]
+    - slug: customers_affected
+      name: Customers affected
+      type: number
+      show_when:
+        fields: {customer_impact: true}        # a checkbox: true or false
+  ```
+
+  Rules: the deciding field must be a `select`, `multi_select` (any chosen
+  option counts) or `checkbox`, and it must be defined **above** the
+  dependent field, so conditions can never loop. Conditions can be chained
+  (C depends on B, which depends on A) and combined with `incident_types`
+  and `severities`; all must hold. If a condition stops holding later, for
+  example after the severity drops, the stored value is kept but no longer
+  shown.
 - **Updates.** The update form starts with the current values. Changes are
   listed in the update message (`Users affected: 12 → 40`) and published as
   `incident.custom_field_changed` events.

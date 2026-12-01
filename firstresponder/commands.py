@@ -8,7 +8,7 @@ import re
 from datetime import datetime, timedelta
 from typing import Callable
 
-from . import forms, messages
+from . import fields, forms, messages
 from .config import Config
 from .service import IncidentError, IncidentService
 
@@ -85,16 +85,24 @@ def handle_form_change(view: dict, *, client, service: IncidentService, config: 
     """Type or severity changed on an open form: re-render it so conditional
     custom fields appear or disappear. Slack keeps what was already typed."""
     values = view.get("state", {}).get("values", {})
-    if view.get("callback_id") == forms.DECLARE:
+    callback = view.get("callback_id")
+    defs = config.custom_fields
+    if callback == forms.DECLARE:
         new = forms.build_declare(config, type_slug=forms.selected(values, forms.B_TYPE),
                                   severity_slug=forms.selected(values, forms.B_SEVERITY),
-                                  next_update_default=now + timedelta(minutes=config.default_next_update_minutes))
-    elif view.get("callback_id") == forms.UPDATE:
+                                  next_update_default=now + timedelta(minutes=config.default_next_update_minutes),
+                                  answers=fields.state_values(defs, "declare", values))
+    elif callback in (forms.UPDATE, forms.RESOLVE):
         inc = service.repo.get(int(view["private_metadata"]))
         if inc is None:
             return
-        new = forms.build_update(config, inc, next_update_default=_next_default(inc, config, now),
-                                 severity_slug=forms.selected(values, forms.B_SEVERITY))
+        form = "update" if callback == forms.UPDATE else "resolve"
+        answers = fields.apply(inc.custom_fields or {}, fields.state_values(defs, form, values))
+        if callback == forms.UPDATE:
+            new = forms.build_update(config, inc, next_update_default=_next_default(inc, config, now),
+                                     severity_slug=forms.selected(values, forms.B_SEVERITY), answers=answers)
+        else:
+            new = forms.build_resolve(config, inc, answers=answers)
     else:
         return
     client.views_update(view_id=view["id"], hash=view.get("hash"), view=new)

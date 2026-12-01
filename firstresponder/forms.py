@@ -75,13 +75,18 @@ def _dispatching(block: dict, on: bool) -> dict:
     return block
 
 
-def _field_blocks(config: Config, form: str, type_slug, severity_slug, values: dict) -> list[dict]:
-    defs = fields.fields_for(config.custom_fields, form, type_slug, severity_slug)
-    return [fields.input_block(f, form, values.get(f.slug)) for f in defs]
+def _field_blocks(config: Config, form: str, type_slug, severity_slug, prefill: dict,
+                  answers: dict | None = None) -> list[dict]:
+    """prefill: values to show in the inputs. answers: values that decide which
+    fields show (the answers on the open form, when redrawing it)."""
+    defs = fields.fields_for(config.custom_fields, form, type_slug, severity_slug,
+                             prefill if answers is None else answers)
+    redraw = fields.controllers(config.custom_fields)
+    return [fields.input_block(f, form, prefill.get(f.slug), redraws=f.slug in redraw) for f in defs]
 
 
 def build_declare(config: Config, *, type_slug: str | None, next_update_default: datetime,
-                  severity_slug: str | None = None) -> dict:
+                  severity_slug: str | None = None, answers: dict | None = None) -> dict:
     severity_slug = severity_slug or config.severities[len(config.severities) // 2].slug
     live = config.has_conditional_fields
     return _modal(DECLARE, "Declare an incident", "Declare", [
@@ -92,12 +97,12 @@ def build_declare(config: Config, *, type_slug: str | None, next_update_default:
         _input(B_CURRENT, "Current status", _text(multiline=True), hint="One point per line."),
         _input(B_NEXT, "Next steps", _text(multiline=True), hint="One point per line."),
         _input(B_UPDATE, "Next update", _when(next_update_default)),
-        *_field_blocks(config, "declare", type_slug, severity_slug, {}),
+        *_field_blocks(config, "declare", type_slug, severity_slug, {}, answers or {}),
     ])
 
 
 def build_update(config: Config, inc: Incident, *, next_update_default: datetime,
-                 severity_slug: str | None = None) -> dict:
+                 severity_slug: str | None = None, answers: dict | None = None) -> dict:
     severity_slug = severity_slug or inc.severity_slug
     return _modal(UPDATE, "Post an update", "Post update", [
         _input(B_STATUS, "Status", _select(config.statuses, inc.status_slug)),
@@ -106,14 +111,14 @@ def build_update(config: Config, inc: Incident, *, next_update_default: datetime
         _input(B_CURRENT, "Current status", _text(multiline=True, initial=inc.current_status), hint="One point per line."),
         _input(B_NEXT, "Next steps", _text(multiline=True, initial=inc.next_steps), hint="One point per line."),
         _input(B_UPDATE, "Next update", _when(next_update_default)),
-        *_field_blocks(config, "update", inc.type_slug, severity_slug, inc.custom_fields or {}),
+        *_field_blocks(config, "update", inc.type_slug, severity_slug, inc.custom_fields or {}, answers),
     ], metadata=str(inc.id))
 
 
-def build_resolve(config: Config, inc: Incident) -> dict:
+def build_resolve(config: Config, inc: Incident, *, answers: dict | None = None) -> dict:
     return _modal(RESOLVE, "Resolve incident", "Resolve", [
         _input(B_RESOLUTION, "What fixed it?", _text(multiline=True)),
-        *_field_blocks(config, "resolve", inc.type_slug, inc.severity_slug, inc.custom_fields or {}),
+        *_field_blocks(config, "resolve", inc.type_slug, inc.severity_slug, inc.custom_fields or {}, answers),
     ], metadata=str(inc.id))
 
 

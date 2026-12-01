@@ -47,6 +47,8 @@ class FieldDef:
     description: str = ""
     incident_types: tuple[str, ...] = ()  # empty: every type
     severities: tuple[str, ...] = ()      # empty: every severity
+    # Dynamic conditions on earlier fields: ((controller slug, accepted values), ...), all must match.
+    when_fields: tuple[tuple[str, tuple], ...] = ()
     show_on_pinned_message: bool = True
 
     @property
@@ -55,21 +57,55 @@ class FieldDef:
 
     @property
     def conditional(self) -> bool:
-        return bool(self.incident_types or self.severities)
+        return bool(self.incident_types or self.severities or self.when_fields)
 
     def applies(self, type_slug: str | None, severity_slug: str | None) -> bool:
         return ((not self.incident_types or type_slug in self.incident_types)
                 and (not self.severities or severity_slug in self.severities))
 
-    def on_form(self, form: str, type_slug: str | None, severity_slug: str | None) -> bool:
-        return form in self.forms and self.applies(type_slug, severity_slug)
-
     def required(self, form: str) -> bool:
         return form in self.required_on
 
 
-def fields_for(defs, form: str, type_slug: str | None, severity_slug: str | None) -> list[FieldDef]:
-    return [f for f in defs if f.on_form(form, type_slug, severity_slug)]
+CONTROLLER_TYPES = ("select", "multi_select", "checkbox")
+
+
+def matches(controller: FieldDef, value, accepted: tuple) -> bool:
+    """Does a controlling field's value satisfy a show_when condition?"""
+    if controller.type == "checkbox":
+        return bool(value) in accepted  # unset counts as unticked
+    if _empty(value):
+        return False
+    if controller.type == "multi_select":
+        return any(v in accepted for v in value)
+    return value in accepted
+
+
+def active_fields(defs, type_slug: str | None, severity_slug: str | None, values: dict) -> list[FieldDef]:
+    """Fields that apply to this incident given its type, severity and current
+    field values. Controllers are always defined before the fields that
+    depend on them, so one pass in order settles everything; a field whose
+    controller is itself inactive is inactive too."""
+    by_slug = {f.slug: f for f in defs}
+    effective, active = {}, []
+    for f in defs:
+        on = f.applies(type_slug, severity_slug) and all(
+            matches(by_slug[slug], effective.get(slug), accepted) for slug, accepted in f.when_fields)
+        effective[f.slug] = values.get(f.slug) if on else None
+        if on:
+            active.append(f)
+    return active
+
+
+def fields_for(defs, form: str, type_slug: str | None, severity_slug: str | None,
+               values: dict | None = None) -> list[FieldDef]:
+    """Fields shown on `form` right now."""
+    return [f for f in active_fields(defs, type_slug, severity_slug, values or {}) if form in f.forms]
+
+
+def controllers(defs) -> set[str]:
+    """Slugs of fields that other fields depend on (their form inputs must redraw the form)."""
+    return {slug for f in defs for slug, _ in f.when_fields}
 
 
 # ---- values -------------------------------------------------------------------
@@ -148,23 +184,39 @@ def validate(defs, form: str, type_slug: str | None, severity_slug: str | None, 
     for fields on this form. Required fields must have a value once the
     changes are applied to `current`. errors maps slug -> message."""
     current = current or {}
-    on_form = {f.slug: f for f in fields_for(defs, form, type_slug, severity_slug)}
+    known = {f.slug for f in defs}
+    on_this_form = {f.slug: f for f in defs if form in f.forms}
+
+    # 1. Read every submitted value we can, so visibility uses the answers just given.
+    coerced, bad = {}, {}
+    for slug, raw in submitted.items():
+        f = on_this_form.get(slug)
+        if f is None:
+            continue
+        try:
+            coerced[slug] = coerce(f, raw)
+        except FieldError as exc:
+            bad[slug] = f"{f.name} {exc}"
+    visible = {f.slug: f for f in fields_for(defs, form, type_slug, severity_slug, apply(current, coerced))}
+
+    # 2. Keep values only for fields that are showing; hidden ones are ignored.
     changes, errors = {}, {}
-    if reject_unknown:
-        for slug in submitted:
-            if slug not in on_form:
-                known = {f.slug for f in defs}
-                errors[slug] = ("is not a field" if slug not in known
-                                else f"is not on the {form} form for this incident type and severity")
-    for slug, f in on_form.items():
-        if slug in submitted:
-            try:
-                changes[slug] = coerce(f, submitted[slug])
-            except FieldError as exc:
-                errors[slug] = f"{f.name} {exc}"
-                continue
-        value = changes[slug] if slug in changes else current.get(slug)
-        if f.required(form) and _empty(value):
+    for slug, raw in submitted.items():
+        if slug not in on_this_form:
+            if reject_unknown:
+                errors[slug] = "is not a field" if slug not in known else f"is not on the {form} form"
+        elif slug not in visible:
+            if reject_unknown and not _empty(raw) and raw is not False:
+                errors[slug] = f"is not on the {form} form for this incident (its show_when conditions are not met)"
+        elif slug in bad:
+            errors[slug] = bad[slug]
+        else:
+            changes[slug] = coerced[slug]
+
+    # 3. Required fields that are showing must end up with a value.
+    final = apply(current, changes)
+    for slug, f in visible.items():
+        if slug not in errors and f.required(form) and _empty(final.get(slug)):
             errors[slug] = f"{f.name} is required"
     return changes, errors
 
@@ -239,12 +291,31 @@ def element(f: FieldDef, value) -> dict:
     return el
 
 
-def input_block(f: FieldDef, form: str, value) -> dict:
+def input_block(f: FieldDef, form: str, value, *, redraws: bool = False) -> dict:
+    """redraws: other fields depend on this one, so changing it re-renders the form."""
     block = {"type": "input", "block_id": f.block_id, "label": _plain(f.name[:2000]),
              "element": element(f, value), "optional": not f.required(form)}
     if f.description:
         block["hint"] = _plain(f.description[:2000])
+    if redraws:
+        block["dispatch_action"] = True
     return block
+
+
+def state_values(defs, form: str, state: dict) -> dict:
+    """Best-effort values currently entered on an open form (for redrawing it).
+    Unreadable entries are skipped; full validation happens on submit."""
+    out = {}
+    for f in defs:
+        if form not in f.forms or f.block_id not in state:
+            continue
+        try:
+            value = coerce(f, read_slack(f, state))
+        except FieldError:
+            continue
+        if value is not None:
+            out[f.slug] = value
+    return out
 
 
 def read_slack(f: FieldDef, state: dict):
@@ -271,9 +342,10 @@ def read_slack(f: FieldDef, state: dict):
 
 
 def validate_slack(defs, form: str, type_slug, severity_slug, state: dict, current: dict | None = None):
-    """Like validate(), for a submitted Slack form. Errors are keyed by block ID."""
-    submitted = {f.slug: read_slack(f, state) for f in fields_for(defs, form, type_slug, severity_slug)}
-    changes, errors = validate(defs, form, type_slug, severity_slug, submitted, current)
+    """Like validate(), for a submitted Slack form. Errors are keyed by block ID.
+    Only fields that were on the form are read; anything hidden is ignored."""
+    submitted = {f.slug: read_slack(f, state) for f in defs if form in f.forms and f.block_id in state}
+    changes, errors = validate(defs, form, type_slug, severity_slug, submitted, current, reject_unknown=False)
     return changes, {BLOCK_PREFIX + slug: msg for slug, msg in errors.items()}
 
 
