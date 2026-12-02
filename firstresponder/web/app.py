@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import mimetypes
 import re
 import secrets
 import threading
@@ -36,6 +37,7 @@ from ..workflows import ACTIONS, TRIGGERS, WorkflowEngine, WorkflowError, parse_
 from . import auth
 
 HERE = Path(__file__).resolve().parent
+mimetypes.add_type("font/woff2", ".woff2")  # not registered on every OS
 COOKIE = "fr_session"
 _SLACK_USER = re.compile(r"^[UW][A-Z0-9]{2,}$")
 
