@@ -1,44 +1,52 @@
 <!doctype html>
+{% from "macros.html" import icon, avatar, csrf_field with context %}
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}FirstResponder{% endblock %} · FirstResponder</title>
   <link rel="stylesheet" href="/static/app.css?v={{ version }}">
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23b3261e'/%3E%3Cpath d='M16 6l9 18H7z' fill='white'/%3E%3C/svg%3E">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23c8322a'/%3E%3Cpath d='M16 7l9 17H7z' fill='white'/%3E%3C/svg%3E">
   <script src="/static/app.js?v={{ version }}" defer></script>
 </head>
 <body>
 <div class="shell">
   <aside class="side">
-    <div class="brand"><span class="logo">▲</span> FirstResponder</div>
+    <a class="brand" href="/"><span class="logo">{{ icon('alert') }}</span> FirstResponder</a>
+    <form class="search" method="get" action="/incidents" role="search">
+      {{ icon('search', 'sm') }}<label class="sr" for="global-q">Search incidents</label>
+      <input id="global-q" type="search" name="q" placeholder="Search incidents" value="{{ request.query_params.get('q', '') if path == '/incidents' }}">
+    </form>
     <nav class="nav">
-      <a href="/" class="{{ 'on' if path == '/' }}">Dashboard</a>
-      <a href="/incidents" class="{{ 'on' if path.startswith('/incidents') }}">Incidents</a>
-      <a href="/tasks" class="{{ 'on' if path.startswith('/tasks') }}">Tasks</a>
-      <a href="/runs" class="{{ 'on' if path.startswith('/runs') }}">Workflow runs</a>
+      <a href="/" class="{{ 'on' if path == '/' }}">{{ icon('home') }} Dashboard</a>
+      <a href="/incidents" class="{{ 'on' if path.startswith('/incidents') }}">{{ icon('alert') }} Incidents{% if nav_open %}<span class="count">{{ nav_open }}</span>{% endif %}</a>
+      <a href="/tasks" class="{{ 'on' if path.startswith('/tasks') }}">{{ icon('tasks') }} Tasks</a>
+      <a href="/runs" class="{{ 'on' if path.startswith('/runs') }}">{{ icon('flow') }} Workflow runs</a>
       {% if view.can('admin') %}
       <div class="label">Admin</div>
-      <a href="/settings/general" class="{{ 'on' if path.startswith('/settings') }}">Settings</a>
+      <a href="/settings/general" class="{{ 'on' if path.startswith('/settings') and not path.startswith('/settings/audit') }}">{{ icon('settings') }} Settings</a>
+      <a href="/settings/audit" class="{{ 'on' if path.startswith('/settings/audit') }}">{{ icon('shield') }} Audit log</a>
       {% endif %}
     </nav>
-    <div class="who">
-      Signed in as <strong>{{ user.username }}</strong> <span class="muted">({{ user.role }})</span>
-      <div class="actions">
-        <a href="/account" class="small">Account</a>
-        <form method="post" action="/logout" class="inline">{% from "macros.html" import csrf_field with context %}{{ csrf_field() }}<button class="btn link small">Sign out</button></form>
-      </div>
-      <div class="muted small">v{{ version }}</div>
+    <div class="grow"></div>
+    <div class="declare"><strong>Declare an incident</strong>Type <code>{{ config.slash_command }}</code> in any Slack channel.</div>
+    <div class="me">
+      {{ avatar(user.slack_user_id) if user.slack_user_id else '' }}{% if not user.slack_user_id %}<span class="av t{{ user.username | tone }}">{{ user.username | initials }}</span>{% endif %}
+      <div class="who"><strong><a href="/account">{{ user.username }}</a></strong><span>{{ user.role | capitalize }}</span></div>
+      <form method="post" action="/logout" class="inline">{{ csrf_field() }}<button class="btn ghost" title="Sign out" aria-label="Sign out">{{ icon('logout') }}</button></form>
     </div>
   </aside>
   <main class="main">
-    {% for kind, text in flashes %}<div class="flash {{ kind }}">{{ text }}</div>{% endfor %}
-    {% if secret %}
-    <div class="secret"><strong>{{ secret[0] }}</strong>: copy it now. It will not be shown again.
-      <code id="secret-value">{{ secret[1] }}</code>
-      <button class="btn small" data-copy="secret-value">Copy</button></div>
-    {% endif %}
-    {% block body %}{% endblock %}
+    <div class="topbar"><div class="crumbs">{% block crumbs %}{% endblock %}</div><div class="actions">{% block topactions %}{% endblock %}</div></div>
+    <div class="content">
+      {% for kind, text in flashes %}<div class="flash {{ kind }}">{{ text }}</div>{% endfor %}
+      {% if secret %}
+      <div class="secret"><strong>{{ secret[0] }}</strong>: copy it now. It will not be shown again.
+        <code id="secret-value">{{ secret[1] }}</code>
+        <button class="btn small" data-copy="secret-value">Copy</button></div>
+      {% endif %}
+      {% block body %}{% endblock %}
+    </div>
   </main>
 </div>
 </body>

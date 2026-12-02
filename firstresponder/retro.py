@@ -4,11 +4,23 @@ prompts at the end are for the team to fill in."""
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Callable
 
 from . import fields
 from .messages import duration
+
+
+_MENTION = re.compile(r"<@([UW][A-Z0-9]+)(?:\|[^>]*)?>")
+_CHANNEL = re.compile(r"<#([CG][A-Z0-9]+)(?:\|([^>]*))?>")
+
+
+def readable(text: str, person: Callable[[str | None], str]) -> str:
+    """Timeline text is stored with Slack markup; show people's names instead."""
+    text = _MENTION.sub(lambda m: "@" + (person(m.group(1)) or m.group(1)), str(text or ""))
+    text = _CHANNEL.sub(lambda m: "#" + (m.group(2) or m.group(1)), text)
+    return text.replace("_unassigned_", "unassigned")
 
 
 def _md(text) -> str:
@@ -69,7 +81,7 @@ def build(inc, *, config, roles: dict, events, tasks, person: Callable[[str | No
 
     lines += ["## Timeline", "", "| Time | Who | What |", "| --- | --- | --- |"]
     for e in events:
-        what = _md(e.text).replace("\n", " ")
+        what = _md(readable(e.text, person)).replace("\n", " ")
         lines.append(f"| {when(e.at)} | {_md(person(e.actor)) if e.actor else ''} | {what} |")
     lines.append("")
 

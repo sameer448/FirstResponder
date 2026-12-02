@@ -180,19 +180,44 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
         found = lookup(slug)
         return found.name if found else (slug or "")
 
-    env.filters.update(local=local, ago=ago, person=people.name)
+    def initials(name: str | None) -> str:
+        words = [w for w in re.split(r"[\s._@-]+", str(name or "")) if w and w[0].isalnum()]
+        if not words:
+            return "?"
+        return (words[0][0] + (words[1][0] if len(words) > 1 else words[0][1:2])).upper()
+
+    def tone(key: str | None) -> int:
+        import zlib
+
+        return zlib.crc32(str(key or "").encode()) % 8
+
+    def status_tone(slug: str | None) -> str:
+        if slug == RESOLVED.slug:
+            return "ok"
+        for i, s in enumerate(cfg().statuses):
+            if s.slug == slug:
+                return str(min(i, 4))
+        return "4"
+
+    def slack_url(inc) -> str | None:
+        return f"https://slack.com/app_redirect?channel={inc.channel_id}" if inc.channel_id else None
+
+    env.filters.update(local=local, ago=ago, person=people.name, initials=initials, tone=tone,
+                       readable=lambda text: retro.readable(text, people.name))
     env.globals.update(
-        version=__version__, sev_rank=sev_rank, dur=dur,
+        version=__version__, sev_rank=sev_rank, dur=dur, status_tone=status_tone, slack_url=slack_url,
         sev_name=lambda s: name_of(cfg().severity, s), status_name=lambda s: name_of(cfg().status, s),
         type_name=lambda s: name_of(cfg().incident_type, s), ident=lambda inc: f"{cfg().identifier_prefix}-{inc.id}",
     )
 
     def render(request: Request, view: View | None, template: str, status: int = 200, **ctx) -> HTMLResponse:
         messages = flashes.pop(view.session.id, []) if view else []
+        nav_open = sum(1 for i in repo.list_incidents(state="open", limit=500) if can_see(view, i)) if view else 0
         secret = shown_secrets.pop(view.session.id, None) if view else None
         html = env.get_template(template).render(
             request=request, view=view, user=view.user if view else None, csrf=view.session.csrf if view else "",
-            config=cfg(), path=request.url.path, flashes=messages, secret=secret, now=clock(), **ctx)
+            config=cfg(), path=request.url.path, flashes=messages, secret=secret, now=clock(), nav_open=nav_open,
+            **ctx)
         return HTMLResponse(html, status_code=status)
 
     def flash(view: View, text: str, kind: str = "ok") -> None:
@@ -435,16 +460,64 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
             "late_updates": sum(1 for i in open_ if i.next_update_at and i.next_update_at < now),
         }
         by_sev = [(s, sum(1 for i in month if i.severity_slug == s.slug)) for s in cfg().severities]
-        recent = [i for i in incidents if not i.is_open][:8]
+        recent = [i for i in incidents if not i.is_open][:6]
+        before = [i for i in incidents if now - timedelta(days=60) <= i.created_at < now - timedelta(days=30)]
+        stats["month_delta"] = len(month) - len(before)
+        # incidents declared per week, last 12 weeks (local weeks starting Monday)
+        today = now.astimezone(cfg().tz).date()
+        start = today - timedelta(days=today.weekday()) - timedelta(weeks=11)
+        weeks = []
+        for w in range(12):
+            first = start + timedelta(weeks=w)
+            count = sum(1 for i in incidents if first <= i.created_at.astimezone(cfg().tz).date() < first + timedelta(days=7))
+            weeks.append({"label": first.strftime("%b %d"), "count": count})
+        chart = bar_chart(weeks)
+        attention = []
+        for inc in open_:
+            if inc.next_update_at and inc.next_update_at < now:
+                attention.append({"inc": inc, "what": "Update overdue", "since": inc.next_update_at})
+        by_id = {i.id: i for i in incidents}
+        for t in overdue_tasks:
+            if t.incident_id in by_id:
+                attention.append({"inc": by_id[t.incident_id], "what": f"Task overdue: {t.title}", "since": t.due_at})
+        attention.sort(key=lambda a: a["since"])
         return render(request, view, "dashboard.html", open_incidents=open_, stats=stats, by_sev=by_sev,
-                      recent=recent, my_tasks=open_tasks[:10],
-                      task_incidents={i.id: i for i in incidents})
+                      recent=recent, my_tasks=open_tasks[:8], task_incidents=by_id, weeks=weeks, chart=chart,
+                      attention=attention[:8],
+                      sev_max=max([n for _, n in by_sev] + [1]))
+
+    def bar_chart(points: list[dict], width: int = 640, height: int = 170) -> dict:
+        """SVG geometry for a single-series bar chart: thin bars, 4px rounded tops on a
+        baseline, a light grid at whole-number ticks, labels on alternate bars."""
+        left, top, bottom = 26, 12, 22
+        plot_h = height - top - bottom
+        top_value = max([p["count"] for p in points] + [1])
+        step = max(1, -(-top_value // 4))           # at most ~4 grid lines, whole numbers
+        ceiling = step * -(-top_value // step)
+        slot = (width - left) / max(len(points), 1)
+        bar_w = min(28.0, slot * 0.56)
+        base = top + plot_h
+        bars = []
+        for i, p in enumerate(points):
+            x = left + slot * i + (slot - bar_w) / 2
+            h = plot_h * p["count"] / ceiling
+            y = base - h
+            r = min(4.0, h, bar_w / 2)
+            path = (f"M{x:.1f},{base:.1f} V{y + r:.1f} Q{x:.1f},{y:.1f} {x + r:.1f},{y:.1f} "
+                    f"H{x + bar_w - r:.1f} Q{x + bar_w:.1f},{y:.1f} {x + bar_w:.1f},{y + r:.1f} V{base:.1f} Z") if h else ""
+            bars.append({**p, "path": path, "cx": x + bar_w / 2, "y": y, "slot_x": left + slot * i, "slot_w": slot,
+                         "show_label": i % 2 == (len(points) - 1) % 2})
+        ticks = [{"value": v, "y": base - plot_h * v / ceiling} for v in range(0, ceiling + 1, step)]
+        return {"width": width, "height": height, "bars": bars, "ticks": ticks, "left": left, "base": base,
+                "top": top, "total": sum(p["count"] for p in points)}
 
     @page("/incidents")
     def incidents(request, view):
         q = request.query_params
         state, type_, sev, text = q.get("state", "all"), q.get("type", ""), q.get("severity", ""), q.get("q", "")
         rows = all_incidents(view)
+        counts = {"all": len(rows), "open": sum(1 for i in rows if i.is_open)}
+        counts["resolved"] = counts["all"] - counts["open"]
         if state == "open":
             rows = [i for i in rows if i.is_open]
         elif state == "resolved":
@@ -457,7 +530,7 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
             needle = text.lower()
             rows = [i for i in rows if needle in i.name.lower() or needle in (i.summary or "").lower()
                     or needle == f"{cfg().identifier_prefix}-{i.id}".lower()]
-        return render(request, view, "incidents.html", rows=rows[:500], total=len(rows),
+        return render(request, view, "incidents.html", rows=rows[:500], total=len(rows), counts=counts,
                       filters={"state": state, "type": type_, "severity": sev, "q": text})
 
     def load(incident_id: int, view: View):
@@ -493,9 +566,16 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
         tab = request.query_params.get("tab", "overview")
         audit.record(view.who, "incident.view", f"{cfg().identifier_prefix}-{inc.id}", ip=client_ip(request),
                      detail={"tab": tab})
+        timeline = repo.events(inc.id)
+        days = []
+        for e in timeline:
+            label = local(e.at, "%A, %B %d")
+            if not days or days[-1][0] != label:
+                days.append((label, []))
+            days[-1][1].append(e)
         ctx = dict(inc=inc, tab=tab, roles=[(r.name, roles.get(r.slug)) for r in cfg().roles],
-                   fields=field_rows(inc), tasks=repo.tasks(inc.id), timeline=repo.events(inc.id),
-                   runs=repo.runs(incident_id=inc.id, limit=50))
+                   fields=field_rows(inc), tasks=repo.tasks(inc.id), timeline=timeline, days=days,
+                   runs=repo.runs(incident_id=inc.id, limit=50), itype=cfg().incident_type(inc.type_slug))
         if tab == "retro":
             ctx["retro"] = build_retro(inc)
         return render(request, view, "incident.html", **ctx)

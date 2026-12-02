@@ -1,46 +1,48 @@
 {% extends "base.html" %}
-{% from "macros.html" import sev, status, person with context %}
+{% from "macros.html" import sev, status, person, icon with context %}
 {% block title %}Incidents{% endblock %}
+{% block crumbs %}Incidents{% endblock %}
 {% block body %}
-<div class="head"><div><h1>Incidents</h1><div class="muted">{{ total }} match{{ 'es' if total != 1 }}</div></div></div>
+<div class="head">
+  <div><h1>Incidents</h1><div class="sub">Declared in Slack with <code>{{ config.slash_command }}</code>, by alerts, or through the API.</div></div>
+</div>
 
-<form class="card row" method="get" action="/incidents">
-  <div class="grow"><label for="q">Search</label><input id="q" type="text" name="q" value="{{ filters.q }}" placeholder="Name, summary or {{ config.identifier_prefix }}-12"></div>
-  <div><label for="state">State</label>
-    <select id="state" name="state">
-      {% for v, l in [('all', 'All'), ('open', 'Open'), ('resolved', 'Resolved')] %}
-      <option value="{{ v }}" {{ 'selected' if filters.state == v }}>{{ l }}</option>{% endfor %}
-    </select></div>
-  <div><label for="type">Type</label>
-    <select id="type" name="type"><option value="">Any</option>
-      {% for t in config.incident_types %}<option value="{{ t.slug }}" {{ 'selected' if filters.type == t.slug }}>{{ t.name }}</option>{% endfor %}
-    </select></div>
-  <div><label for="sev">Severity</label>
-    <select id="sev" name="severity"><option value="">Any</option>
-      {% for s in config.severities %}<option value="{{ s.slug }}" {{ 'selected' if filters.severity == s.slug }}>{{ s.name }}</option>{% endfor %}
-    </select></div>
-  <div><button class="btn primary">Filter</button></div>
+<form class="filters" method="get" action="/incidents">
+  <div class="seg">
+    {% for v, l in [('all', 'All'), ('open', 'Open'), ('resolved', 'Resolved')] %}
+    <a href="?state={{ v }}&type={{ filters.type | urlencode }}&severity={{ filters.severity | urlencode }}&q={{ filters.q | urlencode }}" class="{{ 'on' if filters.state == v }}">{{ l }} <span class="muted">{{ counts[v] }}</span></a>
+    {% endfor %}
+  </div>
+  <input type="hidden" name="state" value="{{ filters.state }}">
+  <input type="search" name="q" value="{{ filters.q }}" placeholder="Search by name, summary or {{ config.identifier_prefix }}-12" aria-label="Search">
+  <select name="type" aria-label="Type"><option value="">All types</option>
+    {% for t in config.incident_types %}<option value="{{ t.slug }}" {{ 'selected' if filters.type == t.slug }}>{{ t.name }}</option>{% endfor %}
+  </select>
+  <select name="severity" aria-label="Severity"><option value="">All severities</option>
+    {% for s in config.severities %}<option value="{{ s.slug }}" {{ 'selected' if filters.severity == s.slug }}>{{ s.name }}</option>{% endfor %}
+  </select>
+  <button class="btn">{{ icon('search', 'sm') }} Filter</button>
 </form>
 
 <div class="card flush">
   {% if rows %}
   <table>
-    <thead><tr><th>ID</th><th>Name</th><th>Severity</th><th>Status</th><th>Type</th><th>Lead</th><th>Declared</th><th>Duration</th></tr></thead>
+    <thead><tr><th>Incident</th><th>Severity</th><th>Status</th><th>Lead</th><th>Declared</th><th class="right">Duration</th></tr></thead>
     <tbody>
     {% for inc in rows %}
-    <tr>
-      <td class="id"><a href="/incidents/{{ inc.id }}">{{ ident(inc) }}</a></td>
-      <td><a href="/incidents/{{ inc.id }}">{{ inc.name }}</a>{% if inc.is_private %} <span class="badge warn">Private</span>{% endif %}</td>
+    <tr class="clickable">
+      <td><a class="title row-link" href="/incidents/{{ inc.id }}">{{ inc.name }}</a>
+        <div class="meta"><span class="inc-id">{{ ident(inc) }}</span> · {{ type_name(inc.type_slug) }}{% if inc.is_private %} · {{ icon('lock', 'sm') }} private{% endif %}</div></td>
       <td>{{ sev(inc.severity_slug) }}</td>
       <td>{{ status(inc) }}</td>
-      <td>{{ type_name(inc.type_slug) }}</td>
       <td>{{ person(inc.lead_id) }}</td>
       <td class="nowrap muted">{{ inc.created_at | local }}</td>
-      <td class="nowrap">{{ dur(inc.created_at, inc.resolved_at) }}</td>
+      <td class="right nowrap">{{ dur(inc.created_at, inc.resolved_at) }}</td>
     </tr>
     {% endfor %}
     </tbody>
   </table>
-  {% else %}<div class="empty">No incidents match.</div>{% endif %}
+  {% else %}<div class="empty">No incidents match these filters.</div>{% endif %}
 </div>
+{% if total > rows | length %}<p class="muted small">Showing the newest {{ rows | length }} of {{ total }}.</p>{% endif %}
 {% endblock %}

@@ -1,139 +1,171 @@
 {% extends "base.html" %}
-{% from "macros.html" import sev, status, person, task_box, csrf_field with context %}
-{% block title %}{{ ident(inc) }}{% endblock %}
+{% from "macros.html" import sev, status, person, avatar, task_box, csrf_field, icon, private_pill with context %}
+{% block title %}{{ ident(inc) }} {{ inc.name }}{% endblock %}
+{% block crumbs %}<a href="/incidents">Incidents</a> <span>/</span> <span class="inc-id">{{ ident(inc) }}</span>{% endblock %}
+{% block topactions %}
+  {% if slack_url(inc) %}<a class="btn" href="{{ slack_url(inc) }}" target="_blank" rel="noopener noreferrer">{{ icon('hash') }} Open in Slack</a>{% endif %}
+  <a class="btn" href="/incidents/{{ inc.id }}/retro.md">{{ icon('download') }} Retrospective</a>
+{% endblock %}
 {% block body %}
 {% set done = tasks | selectattr('is_done') | list | length %}
-<div class="head">
+{% set kind_icons = {'declared': 'alert', 'update': 'update', 'lead': 'lead', 'roles': 'roles', 'note': 'note',
+                     'field': 'pencil', 'task': 'tasks', 'task_done': 'tick', 'resolved': 'flag', 'error': 'error',
+                     'overdue': 'hourglass', 'alert': 'bell'} %}
+<div class="inc-head">
   <div>
-    <div class="muted"><a href="/incidents">Incidents</a> / <code>{{ ident(inc) }}</code></div>
     <h1>{{ inc.name }}</h1>
-    <div class="actions">{{ sev(inc.severity_slug) }} {{ status(inc) }}{% if inc.is_private %} <span class="badge warn">Private</span>{% endif %}
-      <span class="badge plain">{{ type_name(inc.type_slug) }}</span>
-      <span class="muted small">Declared {{ inc.created_at | local }} · open {{ dur(inc.created_at, inc.resolved_at) }}</span></div>
-  </div>
-  <div class="actions">
-    {% if inc.channel_name %}<span class="badge plain">#{{ inc.channel_name }}</span>{% endif %}
-    {% if inc.zoom_url %}<a class="btn" href="{{ inc.zoom_url }}" rel="noopener noreferrer" target="_blank">Join bridge</a>{% endif %}
-    <a class="btn" href="/incidents/{{ inc.id }}/retro.md">Download retrospective</a>
+    <div class="tags">{{ sev(inc.severity_slug) }} {{ status(inc) }} {{ private_pill(inc) }}
+      <span class="pill plain">{{ type_name(inc.type_slug) }}</span>
+      <span class="muted small">Declared {{ inc.created_at | local }} · {{ 'took' if inc.resolved_at else 'open for' }} {{ dur(inc.created_at, inc.resolved_at) }}</span></div>
   </div>
 </div>
 
-<nav class="tabs">
-  {% for key, label in [('overview', 'Overview'), ('tasks', 'Tasks (' ~ done ~ '/' ~ tasks|length ~ ')'), ('timeline', 'Timeline'), ('workflows', 'Workflow runs'), ('retro', 'Retrospective')] %}
-  <a href="?tab={{ key }}" class="{{ 'on' if tab == key }}">{{ label }}</a>
+<nav class="tabs mt">
+  {% for key, label, n in [('overview', 'Overview', None), ('timeline', 'Timeline', timeline | length), ('tasks', 'Tasks', tasks | length), ('workflows', 'Workflow runs', runs | length), ('retro', 'Retrospective', None)] %}
+  <a href="?tab={{ key }}" class="{{ 'on' if tab == key }}">{{ label }}{% if n %} <span class="n">{{ n }}</span>{% endif %}</a>
   {% endfor %}
 </nav>
 
-{% if tab == 'overview' %}
-<div class="grid two">
+<div class="grid detail">
   <div>
-    <div class="card prose"><h2>Summary</h2><p>{{ inc.summary or '—' }}</p></div>
-    <div class="card"><h2>Current status</h2>
-      {% set items = inc.current_status.splitlines() | map('trim') | select | list %}
-      {% if items %}<ul class="bullets">{% for i in items %}<li>{{ i.lstrip('-*• ') }}</li>{% endfor %}</ul>{% else %}<span class="muted">Nothing yet.</span>{% endif %}
-    </div>
-    <div class="card"><h2>Next steps</h2>
-      {% set items = inc.next_steps.splitlines() | map('trim') | select | list %}
-      {% if items %}<ul class="bullets">{% for i in items %}<li>{{ i.lstrip('-*• ') }}</li>{% endfor %}</ul>{% else %}<span class="muted">Nothing yet.</span>{% endif %}
-    </div>
-    {% if inc.resolution %}<div class="card prose"><h2>Resolution</h2><p>{{ inc.resolution }}</p></div>{% endif %}
-  </div>
-  <div>
-    <div class="card"><h2>People</h2>
-      <dl class="kv">
-        <dt>Incident Lead</dt><dd>{{ person(inc.lead_id) }}</dd>
-        {% for name, uid in roles %}<dt>{{ name }}</dt><dd>{{ person(uid) }}</dd>{% endfor %}
-        <dt>Declared by</dt><dd>{{ person(inc.declared_by) }}</dd>
-      </dl>
-    </div>
-    <div class="card"><h2>Facts</h2>
-      <dl class="kv">
-        <dt>Updates</dt><dd>{{ inc.update_count }}</dd>
-        {% if inc.is_open %}<dt>Next update</dt><dd>{{ inc.next_update_at | local }} <span class="muted">({{ inc.next_update_at | ago }})</span></dd>{% endif %}
-        {% if inc.resolved_at %}<dt>Resolved</dt><dd>{{ inc.resolved_at | local }}</dd>{% endif %}
-        <dt>Tasks</dt><dd>{{ done }} of {{ tasks | length }} done</dd>
-        {% for name, value in fields %}<dt>{{ name }}</dt><dd>{{ value }}</dd>{% endfor %}
-      </dl>
-    </div>
-  </div>
-</div>
-
-{% elif tab == 'tasks' %}
-<div class="grid two">
-  <div class="card">
-    <h2>Tasks <span class="muted small">{{ done }} of {{ tasks | length }} done</span></h2>
-    {% if tasks %}
-    <div class="bar mb"><span class="w{{ ((done / tasks|length * 10) | round(0, 'floor') | int) * 10 }}"></span></div>
-    {% for t in tasks | sort(attribute='is_done') %}
-    <div class="task {{ 'done' if t.is_done }}">
-      {{ task_box(t, '/incidents/' ~ inc.id ~ '?tab=tasks') }}
-      <div class="title">{{ t.title }}</div>
-      <div class="small muted nowrap">
-        {% if t.assignee %}{{ person(t.assignee) }}{% endif %}
-        {% if t.due_at and not t.is_done %} · due {{ t.due_at | local('%b %d') }}{% if t.due_at < now %} <span class="badge warn">overdue</span>{% endif %}{% endif %}
-        {% if t.is_done %} · done {{ t.done_at | ago }} by {{ person(t.done_by) }}{% endif %}
+  {% if tab == 'overview' %}
+    <div class="card prose"><div class="section-label">Summary</div><p>{{ inc.summary or 'No summary yet.' }}</p></div>
+    <div class="grid half">
+      <div class="card"><div class="section-label">Current status</div>
+        {% set items = inc.current_status.splitlines() | map('trim') | select | list %}
+        {% if items %}<ul class="bullets">{% for i in items %}<li>{{ i.lstrip('-*• ') }}</li>{% endfor %}</ul>{% else %}<span class="muted">Nothing yet.</span>{% endif %}
+      </div>
+      <div class="card"><div class="section-label">Next steps</div>
+        {% set items = inc.next_steps.splitlines() | map('trim') | select | list %}
+        {% if items %}<ul class="bullets">{% for i in items %}<li>{{ i.lstrip('-*• ') }}</li>{% endfor %}</ul>{% else %}<span class="muted">Nothing yet.</span>{% endif %}
       </div>
     </div>
-    {% endfor %}
-    {% else %}<div class="muted">No tasks yet.</div>{% endif %}
-  </div>
-  {% if view.can('responder') %}
-  <form class="card" method="post" action="/incidents/{{ inc.id }}/tasks">
-    <h2>Add a task</h2>
-    {{ csrf_field() }}
-    <div class="field"><label for="tt">Task</label><input id="tt" type="text" name="title" maxlength="300" required placeholder="Rotate the leaked API key"></div>
-    <div class="field"><label for="ta">Owner (Slack user ID)</label><input id="ta" type="text" name="assignee" placeholder="U0123ABCD">
-      <div class="help">In Slack you can pick a person instead: Tasks button on the pinned message.</div></div>
-    <div class="field"><label for="td">Due</label><input id="td" type="date" name="due"></div>
-    <button class="btn primary">Add task</button>
-    <div class="help small muted">It is posted in the incident channel too.</div>
-  </form>
+    {% if inc.resolution %}<div class="card prose"><div class="section-label">Resolution</div><p>{{ inc.resolution }}</p></div>{% endif %}
+    <div class="card flush">
+      <div class="card-head"><h2>Recent activity</h2><a class="small" href="?tab=timeline">Full timeline</a></div>
+      <div class="pad">
+        <ul class="feed">
+          {% for e in timeline[-5:] | reverse %}
+          <li><span class="node k-{{ e.kind }}">{{ icon(kind_icons.get(e.kind, 'note')) }}</span>
+            <div class="body"><div class="line">{% if e.actor %}<strong>{{ e.actor | person }}</strong>{% endif %}<span class="when">{{ e.at | ago }}</span></div>
+              <div class="text">{{ e.text | readable }}</div></div></li>
+          {% else %}<li class="muted">No activity yet.</li>{% endfor %}
+        </ul>
+      </div>
+    </div>
+
+  {% elif tab == 'timeline' %}
+    <div class="card">
+      {% for label, events in days %}
+      <div class="day">{{ label }}</div>
+      <ul class="feed">
+        {% for e in events %}
+        <li><span class="node k-{{ e.kind }}" title="{{ e.kind | replace('_', ' ') }}">{{ icon(kind_icons.get(e.kind, 'note')) }}</span>
+          <div class="body"><div class="line">{% if e.actor %}<strong>{{ e.actor | person }}</strong>{% endif %}
+            <span class="muted small">{{ e.kind | replace('_', ' ') }}</span><span class="when">{{ e.at | local('%H:%M') }}</span></div>
+            <div class="text">{{ e.text | readable }}</div></div></li>
+        {% endfor %}
+      </ul>
+      {% else %}<div class="empty">No entries yet.</div>{% endfor %}
+    </div>
+    {% if view.can('responder') %}
+    <form class="card" method="post" action="/incidents/{{ inc.id }}/notes">
+      {{ csrf_field() }}
+      <div class="section-label">Add a note</div>
+      <div class="field"><textarea name="text" maxlength="4000" required placeholder="What happened, what you found, what you decided"></textarea></div>
+      <button class="btn primary">{{ icon('note', 'sm') }} Add to timeline</button>
+    </form>
+    {% endif %}
+
+  {% elif tab == 'tasks' %}
+    <div class="card flush">
+      <div class="card-head"><h2>Tasks <span class="muted">{{ done }} of {{ tasks | length }} done</span></h2></div>
+      {% if tasks %}
+      <div class="pad"><div class="bar mb"><span class="w{{ ((done / tasks|length * 10) | round(0, 'floor') | int) * 10 }}"></span></div></div>
+      {% for t in tasks | sort(attribute='is_done') %}
+      <div class="task {{ 'done' if t.is_done }}">
+        {{ task_box(t, '/incidents/' ~ inc.id ~ '?tab=tasks') }}
+        <div class="title">{{ t.title }}
+          <div class="small muted">
+            {% if t.due_at and not t.is_done %}Due {{ t.due_at | local('%b %d') }}{% if t.due_at < now %} <span class="pill warn">overdue</span>{% endif %}{% endif %}
+            {% if t.is_done %}Done {{ t.done_at | ago }} by {{ t.done_by | person }}{% endif %}
+          </div></div>
+        {% if t.assignee %}{{ person(t.assignee) }}{% endif %}
+      </div>
+      {% endfor %}
+      {% else %}<div class="empty">No tasks yet. Add one here or with <code>{{ config.slash_command }} task</code> in Slack.</div>{% endif %}
+    </div>
+    {% if view.can('responder') %}
+    <form class="card" method="post" action="/incidents/{{ inc.id }}/tasks">
+      {{ csrf_field() }}
+      <div class="section-label">Add a task</div>
+      <div class="row">
+        <div class="grow field"><label for="tt">Task</label><input id="tt" type="text" name="title" maxlength="300" required placeholder="Rotate the leaked API key"></div>
+        <div class="field"><label for="ta">Owner (Slack user ID)</label><input id="ta" type="text" name="assignee" placeholder="U0123ABCD"></div>
+        <div class="field"><label for="td">Due</label><input id="td" type="date" name="due"></div>
+        <div class="field"><button class="btn primary">{{ icon('plus', 'sm') }} Add task</button></div>
+      </div>
+      <div class="help">Posted in the incident channel too. In Slack you can pick the owner by name with the Tasks button.</div>
+    </form>
+    {% endif %}
+
+  {% elif tab == 'workflows' %}
+    <div class="card flush">
+      {% if runs %}
+      <table>
+        <thead><tr><th>Workflow</th><th>Trigger</th><th>Status</th><th>Started</th><th>Steps</th></tr></thead>
+        <tbody>
+        {% for r in runs %}
+        <tr><td><code>{{ r.workflow_id }}</code></td><td class="small">{{ r.trigger }}</td>
+            <td><span class="pill {{ 'ok' if r.status == 'succeeded' else ('warn' if r.status in ('partial', 'running') else 'err') }}">{{ r.status }}</span></td>
+            <td class="nowrap muted">{{ r.started_at | local }}</td>
+            <td class="small">{% for s in r.steps %}<div>{{ s.get('action') }}: {{ s.get('status') }}{% if s.get('detail') or s.get('error') %} <span class="muted">({{ s.get('detail') or s.get('error') }})</span>{% endif %}</div>{% endfor %}</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      {% else %}<div class="empty">No workflow has run on this incident.</div>{% endif %}
+    </div>
+
+  {% elif tab == 'retro' %}
+    <div class="card">
+      <h2>Retrospective draft <span class="actions"><button class="btn small" data-copy="retro-md">Copy</button>
+        <a class="btn small" href="/incidents/{{ inc.id }}/retro.md">{{ icon('download', 'sm') }} Download .md</a></span></h2>
+      <p class="muted">Built from the timeline, fields and tasks. Paste it into your wiki or doc tool and fill in the discussion.</p>
+      <textarea id="retro-md" class="code" readonly>{{ retro }}</textarea>
+    </div>
   {% endif %}
-</div>
-
-{% elif tab == 'timeline' %}
-<div class="grid two">
-  <div class="card">
-    <ol class="timeline">
-      {% for e in timeline %}
-      <li><div><div class="when">{{ e.at | local }}</div><div class="kind">{{ e.kind | replace('_', ' ') }}</div></div>
-          <div>{% if e.actor %}<strong>{{ e.actor | person }}</strong> · {% endif %}{{ e.text }}</div></li>
-      {% else %}<li class="muted">No entries.</li>{% endfor %}
-    </ol>
   </div>
-  {% if view.can('responder') %}
-  <form class="card" method="post" action="/incidents/{{ inc.id }}/notes">
-    <h2>Add a note</h2>
-    {{ csrf_field() }}
-    <div class="field"><textarea name="text" maxlength="4000" required placeholder="What happened, what you found, what you decided"></textarea></div>
-    <button class="btn primary">Add to timeline</button>
-  </form>
-  {% endif %}
-</div>
 
-{% elif tab == 'workflows' %}
-<div class="card flush">
-  {% if runs %}
-  <table>
-    <thead><tr><th>Workflow</th><th>Trigger</th><th>Status</th><th>Started</th><th>Steps</th></tr></thead>
-    <tbody>
-    {% for r in runs %}
-    <tr><td><code>{{ r.workflow_id }}</code></td><td class="small">{{ r.trigger }}</td>
-        <td><span class="badge {{ 'done' if r.status == 'succeeded' else ('warn' if r.status in ('partial', 'running') else 'open') }}">{{ r.status }}</span></td>
-        <td class="nowrap muted">{{ r.started_at | local }}</td>
-        <td class="small">{% for s in r.steps %}<div>{{ s.get('action') }}: {{ s.get('status') }}{% if s.get('detail') or s.get('error') %} <span class="muted">({{ s.get('detail') or s.get('error') }})</span>{% endif %}</div>{% endfor %}</td></tr>
-    {% endfor %}
-    </tbody>
-  </table>
-  {% else %}<div class="empty">No workflow has run on this incident.</div>{% endif %}
+  <aside>
+    <div class="card flush">
+      <div class="card-head"><h2>Properties</h2><span class="inc-id">{{ ident(inc) }}</span></div>
+      <div class="props">
+        <div class="p"><span>Severity</span><span>{{ sev(inc.severity_slug) }}</span></div>
+        <div class="p"><span>Status</span><span>{{ status(inc) }}</span></div>
+        <div class="p"><span>Type</span><span>{{ type_name(inc.type_slug) }}</span></div>
+        {% if inc.is_open and inc.next_update_at %}
+        <div class="p"><span>Next update</span><span>{{ inc.next_update_at | local }}{% if inc.next_update_at < now %} <span class="pill warn">overdue</span>{% else %} <span class="muted small">{{ inc.next_update_at | ago }}</span>{% endif %}</span></div>
+        {% endif %}
+        <div class="sep"></div>
+        <div class="p"><span>Incident Lead</span><span>{{ person(inc.lead_id) }}</span></div>
+        {% for name, uid in roles %}<div class="p"><span>{{ name }}</span><span>{{ person(uid) }}</span></div>{% endfor %}
+        <div class="p"><span>Declared by</span><span>{{ person(inc.declared_by) }}</span></div>
+        <div class="sep"></div>
+        <div class="p"><span>Declared</span><span>{{ inc.created_at | local }}</span></div>
+        {% if inc.resolved_at %}<div class="p"><span>Resolved</span><span>{{ inc.resolved_at | local }}</span></div>{% endif %}
+        <div class="p"><span>Duration</span><span>{{ dur(inc.created_at, inc.resolved_at) }}</span></div>
+        <div class="p"><span>Updates</span><span>{{ inc.update_count }}</span></div>
+        <div class="p"><span>Tasks</span><span>{{ done }} of {{ tasks | length }} done</span></div>
+        {% if fields %}<div class="sep"></div>
+        {% for name, value in fields %}<div class="p"><span>{{ name }}</span><span>{{ value }}</span></div>{% endfor %}{% endif %}
+      </div>
+      <div class="links">
+        {% if slack_url(inc) %}<a href="{{ slack_url(inc) }}" target="_blank" rel="noopener noreferrer">{{ icon('hash', 'sm') }} {{ inc.channel_name or 'Slack channel' }}</a>{% endif %}
+        {% if inc.zoom_url %}<a href="{{ inc.zoom_url }}" target="_blank" rel="noopener noreferrer">{{ icon('video', 'sm') }} Join the bridge</a>{% endif %}
+        {% for b in (itype.bookmarks if itype else []) %}<a href="{{ b.url }}" target="_blank" rel="noopener noreferrer">{{ icon('doc', 'sm') }} {{ b.title }}</a>{% endfor %}
+        {% for b in config.default_bookmarks %}<a href="{{ b.url }}" target="_blank" rel="noopener noreferrer">{{ icon('doc', 'sm') }} {{ b.title }}</a>{% endfor %}
+      </div>
+    </div>
+  </aside>
 </div>
-
-{% elif tab == 'retro' %}
-<div class="card">
-  <h2>Retrospective draft <span class="actions"><button class="btn small" data-copy="retro-md">Copy</button>
-    <a class="btn small" href="/incidents/{{ inc.id }}/retro.md">Download .md</a></span></h2>
-  <p class="muted">Built from the timeline, fields and tasks. Paste it into your wiki or doc tool and fill in the discussion.</p>
-  <textarea id="retro-md" class="code" readonly>{{ retro }}</textarea>
-</div>
-{% endif %}
 {% endblock %}
