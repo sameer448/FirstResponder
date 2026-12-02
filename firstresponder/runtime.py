@@ -26,7 +26,7 @@ RESTART_KEYS = {
 
 class Runtime:
     def __init__(self, *, config_path: Path, service, engine=None, bus=None, dispatcher=None,
-                 env: Mapping[str, str] | None = None, zoom_factory=None):
+                 env: Mapping[str, str] | None = None, zoom_factory=None, audit=None):
         self.config_path = Path(config_path)
         self.service = service
         self.engine = engine
@@ -34,6 +34,7 @@ class Runtime:
         self.dispatcher = dispatcher
         self.env = os.environ if env is None else env
         self.zoom_factory = zoom_factory  # (account_id, client_id, secret) -> client
+        self.audit = audit
         self.started_with = service.config
         self._dispatcher_running = bool(dispatcher and getattr(dispatcher, "targets", None))
 
@@ -79,6 +80,8 @@ class Runtime:
             out.append(RESTART_KEYS["api"])
         if config.web.enabled != old.web.enabled or config.api.enabled != old.api.enabled:
             out.append(RESTART_KEYS["web.enabled"])
+        if config.web.sso and not self.env.get(config.web.sso.client_secret_env):
+            out.append(f"single sign-on after setting {config.web.sso.client_secret_env} in .env")
         return out
 
     # ---- apply ---------------------------------------------------------------------
@@ -100,6 +103,9 @@ class Runtime:
                                                   self.env["ZOOM_CLIENT_SECRET"])
         if self.engine is not None:
             self.engine.workflows = tuple(workflows)
+        if self.audit is not None and hasattr(self.audit, "repo"):
+            self.audit.file = self.config_path.resolve().parent / config.audit.file if config.audit.file else None
+            self.audit.log_views = config.audit.log_views
         log.info("Settings applied (%d workflow(s))", len(workflows))
         return [f"Restart FirstResponder to apply {item}." for item in self.restart_needed(config)]
 

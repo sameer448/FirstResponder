@@ -8,7 +8,7 @@
     <tbody>
     {% for u in users %}
     <tr>
-      <td><strong>{{ u.username }}</strong>{% if u.id == user.id %} <span class="badge plain">you</span>{% endif %}{% if u.disabled %} <span class="badge open">disabled</span>{% endif %}</td>
+      <td><strong>{{ u.username }}</strong>{% if u.email %} <span class="small muted">{{ u.email }}</span>{% endif %}{% if u.sso_subject %} <span class="badge plain">SSO</span>{% endif %}{% if u.slack_user_id %} <span class="badge plain" title="{{ u.slack_user_id }}">Slack</span>{% endif %}{% if u.id == user.id %} <span class="badge plain">you</span>{% endif %}{% if u.disabled %} <span class="badge open">disabled</span>{% endif %}</td>
       <td>
         <form class="inline" method="post" action="/settings/users/{{ u.id }}">{{ csrf_field() }}<input type="hidden" name="do" value="role">
           <select name="role">{% for r in roles %}<option {{ 'selected' if u.role == r }}>{{ r }}</option>{% endfor %}</select>
@@ -26,6 +26,34 @@
     </tbody>
   </table>
 </div>
+<form class="card" method="post" action="/settings/sso">
+  {{ csrf_field() }}
+  <h2>Single sign-on</h2>
+  <p class="muted">Sign in with Slack, Okta, Microsoft Entra ID, Google or any OpenID Connect provider. People get an account the first time they sign in.
+    Register the callback URL <code>{{ (config.web.public_url or 'https://<your public URL>') }}/auth/callback</code> with the provider; the client secret goes in .env.</p>
+  {% if sso and not secret_set %}<div class="flash warn">{{ sso.client_secret_env }} is not set in .env, so sign-in will not work yet.</div>{% endif %}
+  <div class="row">
+    <div class="grow field"><label for="sp">Provider</label><select id="sp" name="provider">
+      {% for v, l in [('off', 'Off (local accounts only)'), ('slack', 'Sign in with Slack'), ('oidc', 'Other OpenID Connect provider')] %}
+      <option value="{{ v }}" {{ 'selected' if (sso and sso.provider == v) or (not sso and v == 'off') }}>{{ l }}</option>{% endfor %}
+    </select></div>
+    <div class="grow field"><label for="si">Issuer URL</label><input id="si" type="text" name="issuer" value="{{ sso.issuer if sso and sso.provider == 'oidc' }}" placeholder="https://login.microsoftonline.com/<tenant>/v2.0">
+      <div class="help">Not needed for Slack.</div></div>
+  </div>
+  <div class="row">
+    <div class="grow field"><label for="sc">Client ID</label><input id="sc" type="text" name="client_id" value="{{ sso.client_id if sso }}"></div>
+    <div class="grow field"><label for="ss">Client secret variable in .env</label><input id="ss" type="text" name="client_secret_env" value="{{ sso.client_secret_env if sso else 'SSO_CLIENT_SECRET' }}"></div>
+  </div>
+  <div class="row">
+    <div class="grow field"><label for="sd">Allowed email domains</label><textarea id="sd" name="allowed_domains" placeholder="example.com">{{ sso.allowed_domains | join('\n') if sso }}</textarea>
+      <div class="help">One per line. Empty: anyone your provider lets in.</div></div>
+    <div class="grow field"><label for="sa">Always admin</label><textarea id="sa" name="admins" placeholder="you@example.com">{{ sso.admins | join('\n') if sso }}</textarea></div>
+    <div class="field"><label for="sr">New people get</label><select id="sr" name="default_role">{% for r in roles %}<option {{ 'selected' if (sso and sso.default_role == r) or (not sso and r == 'viewer') }}>{{ r }}</option>{% endfor %}</select></div>
+  </div>
+  <label class="check"><input type="checkbox" name="password_login" {{ 'checked' if password_login }}> Keep local password accounts (recommended as a break-glass way in)</label>
+  <div class="actions"><button class="btn primary">Save sign-in settings</button></div>
+</form>
+
 <form class="card" method="post" action="/settings/users">
   {{ csrf_field() }}
   <h2>Add a user</h2>

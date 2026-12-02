@@ -1,0 +1,26 @@
+{% extends "settings/_layout.html" %}
+{% block settings %}
+<form class="card row" method="get" action="/settings/audit">
+  <div class="grow"><label for="aa">Who</label><input id="aa" type="text" name="actor" value="{{ filters.actor }}" placeholder="web:alex or api:siem"></div>
+  <div class="grow"><label for="ac">What (starts with)</label><input id="ac" type="text" name="action" value="{{ filters.action }}" placeholder="login, incident.view, web.post, api."></div>
+  <div><button class="btn primary">Filter</button></div>
+  <div><a class="btn" href="/settings/audit.csv">Export CSV</a></div>
+</form>
+<div class="card flush">
+  <h2 class="pad">Audit log</h2>
+  <p class="muted pad">Sign-ins, incident views and exports, every change made in the web UI, and every API call.{% if file %} Also written to <code>{{ file }}</code>.{% endif %}</p>
+  {% if rows %}
+  <table>
+    <thead><tr><th>When</th><th>Who</th><th>What</th><th>Target</th><th>From</th><th>Result</th></tr></thead>
+    <tbody>
+    {% for r in rows %}
+    <tr><td class="small nowrap">{{ r.at | local('%b %d %H:%M:%S') }}</td><td class="small">{{ r.actor }}</td><td class="small"><code>{{ r.action }}</code></td>
+      <td class="small">{{ r.target }}</td><td class="small muted">{{ r.ip }}</td>
+      <td><span class="badge {{ 'done' if r.outcome == 'ok' else 'open' }}">{{ r.outcome }}</span></td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% if more %}<div class="pad"><a class="btn small" href="?actor={{ filters.actor | urlencode }}&action={{ filters.action | urlencode }}&before={{ more }}">Older</a></div>{% endif %}
+  {% else %}<div class="empty">Nothing recorded yet.</div>{% endif %}
+</div>
+{% endblock %}

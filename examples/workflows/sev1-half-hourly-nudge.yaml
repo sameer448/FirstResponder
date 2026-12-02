@@ -1,0 +1,14 @@
+# Every 30 minutes while a SEV1 is open, remind the channel what is expected.
+id: sev1-half-hourly-nudge
+name: Half-hourly SEV1 check-in
+triggers: [schedule]
+schedule:
+  every_minutes: 30
+when:
+  rules:
+    - {field: incident.severity, is: sev1}
+steps:
+  - action: slack.post_message
+    text: >-
+      :stopwatch: {{ incident.identifier }} has been open a while. {{ incident.lead | mention }}, is the
+      status current? Open tasks and the next update time are on the pinned card.

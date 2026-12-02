@@ -23,10 +23,11 @@ RESOLVED = "incident.resolved"
 TASK_CREATED = "task.created"
 TASK_COMPLETED = "task.completed"
 TASK_REOPENED = "task.reopened"
+UPDATE_OVERDUE = "incident.update_overdue"
 
 EVENT_TYPES = (DECLARED, CHANNEL_CREATED, UPDATED, STATUS_CHANGED, SEVERITY_CHANGED, LEAD_CHANGED,
                ROLES_CHANGED, NOTE_ADDED, CUSTOM_FIELD_CHANGED, RESOLVED, TASK_CREATED, TASK_COMPLETED,
-               TASK_REOPENED)
+               TASK_REOPENED, UPDATE_OVERDUE)
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -44,6 +45,7 @@ def incident_dict(inc, config, roles: dict[str, str] | None = None) -> dict:
         "identifier": f"{config.identifier_prefix}-{inc.id}",
         "name": inc.name,
         "summary": inc.summary,
+        "private": bool(getattr(inc, "is_private", False)),
         "type": named(config.incident_type, inc.type_slug),
         "severity": named(config.severity, inc.severity_slug),
         "status": named(config.status, inc.status_slug),
@@ -75,17 +77,22 @@ def event_payload(event, incident: dict | None) -> dict:
 
 
 class EventBus:
-    def __init__(self, repo, config, *, webhook_routes: Callable[[str], list[str]] | None = None,
+    def __init__(self, repo, config, *, webhook_routes: Callable[..., list[str]] | None = None,
                  clock: Callable[[], datetime] | None = None):
-        """webhook_routes(event_type) -> names of the webhooks that want it."""
+        """webhook_routes(event_type, private) -> names of the webhooks that want it."""
         self.repo = repo
         self.config = config
-        self.webhook_routes = webhook_routes or (lambda _type: [])
+        self.webhook_routes = webhook_routes or (lambda _type, _private=False: [])
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self._subscribers: list[Callable[[dict], None]] = []
 
     def subscribe(self, handler: Callable[[dict], None]) -> None:
         self._subscribers.append(handler)
+
+    def _routes(self, event_type: str, inc) -> list[str]:
+        if inc is not None and getattr(inc, "is_private", False):
+            return self.webhook_routes(event_type, True)
+        return self.webhook_routes(event_type)
 
     def publish(self, event_type: str, inc, actor: str | None, data: dict | None = None) -> dict:
         if event_type not in EVENT_TYPES:
@@ -95,7 +102,7 @@ class EventBus:
         stored["incident"] = snapshot  # webhooks see the incident as it was when the event happened
         event = self.repo.record_event(type=event_type, incident_id=inc.id if inc is not None else None,
                                        actor=actor, data=stored, at=self.clock(),
-                                       webhooks=self.webhook_routes(event_type))
+                                       webhooks=self._routes(event_type, inc))
         payload = event_payload(event, snapshot)
         payload["data"] = data or {}
         for handler in self._subscribers:

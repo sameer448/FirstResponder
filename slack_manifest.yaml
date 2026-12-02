@@ -14,6 +14,8 @@ features:
       usage_hint: "[type] | update | roles | task <text> | tasks | note <text> | timeline | resolve | help"
       should_escape: true
 oauth_config:
+  # For Sign in with Slack (optional), also add under OAuth & Permissions:
+  #   redirect URL https://<your public URL>/auth/callback, user scopes openid, email, profile.
   scopes:
     bot:
       - commands

@@ -154,6 +154,87 @@ internet. Set `web.public_url` (e.g. `https://firstresponder.example.com`) to
 get **Open in web UI** links in Slack; keep `api.host: 127.0.0.1` and put a
 reverse proxy with TLS in front if people reach it from other machines.
 
+### Single sign-on
+
+Sign in with Slack, Okta, Microsoft Entra ID, Google Workspace or any other
+OpenID Connect provider (**Settings → Users and sign-in**, or `web.sso`):
+
+```yaml
+web:
+  enabled: true
+  public_url: https://firstresponder.example.com   # required; the callback is <public_url>/auth/callback
+  sso:
+    provider: slack            # or oidc, with issuer: https://login.microsoftonline.com/<tenant>/v2.0 etc.
+    client_id: "1234.5678"
+    client_secret_env: SSO_CLIENT_SECRET   # the secret itself goes in .env
+    allowed_domains: [example.com]
+    default_role: viewer       # for people signing in for the first time
+    admins: [you@example.com]  # always admin
+  password_login: true         # keep local accounts as a break-glass way in
+```
+
+- **Slack:** in your Slack app, under **OAuth & Permissions**, add the redirect
+  URL `https://<public_url>/auth/callback` and the user scopes `openid`, `email`
+  and `profile`. The client ID and secret are on **Basic Information**. Slack
+  only accepts https redirect URLs, so this needs your public, TLS-terminated
+  address. People who sign in with Slack act as themselves: their tasks and
+  notes show up as @mentions in Slack, and they can see private incidents
+  they are part of.
+- **Other providers:** register a web application with the same redirect URL
+  and the scopes `openid email profile`.
+
+FirstResponder uses the authorization code flow with PKCE, state and nonce,
+accepts only verified email addresses, and creates the account on first
+sign-in.
+
+### Private incidents
+
+Tick **Private incident** on the declare form, set `private: true` on an
+incident type (insider, HR, legal) or an alert source, or send
+`"private": true` to the API. A private incident:
+- has a channel named by its ID (`ir-2026-12-03-security-ir-12`), not by its name;
+- is never announced in the announcement channel;
+- is not sent to webhooks unless a webhook has `include_private: true`;
+- is invisible (404) to API keys unless they were created with `--private`;
+- in the web UI, is shown only to admins and to people involved in it
+  (declarer, lead, role holders, task owners, matched by their Slack account
+  after Sign in with Slack).
+
+### Audit log
+
+**Settings → Audit log** records sign-ins (and failures), every incident page
+view and export, every change made in the web UI, user and key management,
+and every API call (including refused ones), with who, when and from where.
+Filter it, page through it, or export it as CSV. Set `audit.file:
+audit.jsonl` to also append every entry as a JSON line next to the config, for
+your SIEM to collect. Passwords and form text are never logged.
+
+## Alerts from monitoring tools
+
+Point Grafana, Datadog, Prometheus Alertmanager, your SIEM or anything that can
+POST JSON at FirstResponder, and it declares the incident:
+
+```yaml
+alert_sources:
+  - name: grafana                       # POST /api/v1/alerts/grafana
+    lead: U0123ONCALL                   # Slack user ID (or a template)
+    type: infrastructure
+    severity: "{% if alert.commonLabels.severity == 'critical' %}sev1{% else %}sev3{% endif %}"
+    title: "{{ alert.title }}"
+    summary: "{{ alert.message }}"
+    dedup_key: "{{ alert.groupKey }}"
+    declare_when: "{{ alert.status == 'firing' }}"
+    resolve_when: "{{ alert.status == 'resolved' }}"
+    auto_resolve: false                 # true: resolve the incident too (otherwise it is noted)
+```
+
+Send the alert with a write API key in `Authorization: Bearer fr_…` (Grafana
+and Datadog webhooks can add that header). While the incident is open, alerts
+with the same dedup key are added to its timeline instead of declaring again.
+Every alert and what happened to it is listed under **Settings → Alert
+sources**. Alert content is untrusted: templates run in a sandbox, the result
+is validated like any other input, and the Slack messages escape it.
+
 ## Custom fields
 
 Define your own fields in `firstresponder.yaml`. FirstResponder adds them to
@@ -255,10 +336,26 @@ steps:
     continue_on_error: true
 ```
 
-**Triggers.** Any event type (see *Events and webhooks* below), or `manual`
-for workflows people run with `/ir run <id>` in the incident channel.
-`/ir run` on its own lists them. `incident.declared` fires once the channel,
-invites, bridge and kickoff message are in place.
+**Triggers.** Any event type (see *Events and webhooks* below), `manual`
+for workflows people run with `/ir run <id>` in the incident channel (`/ir run`
+on its own lists them), or `schedule`. `incident.declared` fires once the
+channel, invites, bridge and kickoff message are in place.
+
+**Scheduled workflows and escalation.** While an incident is open:
+
+```yaml
+triggers: [schedule]
+schedule:
+  every_minutes: 30            # run every 30 minutes, or:
+  # after_minutes: 45          # run once, 45 minutes after...
+  # since: last_update         # ...the last update (a new update re-arms it); default: declared
+when: [{field: incident.severity, is: sev1}]
+```
+
+When an update is `update_overdue_minutes` late (default 5), FirstResponder
+says so in the channel, mentioning the lead, and fires `incident.update_overdue`
+once per missed update. Use that event to escalate, e.g. page the incident
+commander through PagerDuty. See `examples/workflows/`.
 
 **Conditions.** `field` is a path into the incident or the event, for example:
 
@@ -287,6 +384,8 @@ invites, bridge and kickoff message are in place.
 | `incident.set_field` | `field` (custom field slug), `value` |
 | `incident.assign_role` | `role` (`lead` or a role slug), `user` |
 | `incident.add_task` | `title`; `assignee` (a Slack user ID, e.g. `"{{ incident.lead }}"`), `due_in_hours` |
+| `pagerduty.event` | `routing_key_env` (the variable holding the PagerDuty integration key); `summary`, `severity` (critical, error, warning, info), `event_action` (trigger, acknowledge, resolve; default trigger), `dedup_key` (default the incident identifier), `source` |
+| `jira.create_issue` | `base_url` (https://…atlassian.net), `project` (key), `summary`, `email_env`, `token_env`; `issue_type` (default Task), `description`, `labels`, `post_link` (default true: link and bookmark in the channel), `save_to_field` (custom field for the issue key) |
 | `http.request` | `url`; `method` (default POST), `json` or `body`, `headers`, `headers_from_env`, `timeout` (seconds) |
 
 Every step can have a `name` and `continue_on_error: true`. Otherwise the
@@ -374,7 +473,7 @@ Every change to an incident is recorded as an event:
 `incident.declared` · `incident.channel_created` · `incident.updated` ·
 `incident.status_changed` · `incident.severity_changed` · `incident.lead_changed` ·
 `incident.roles_changed` · `incident.note_added` · `incident.custom_field_changed` ·
-`incident.resolved` · `task.created` · `task.completed` · `task.reopened`
+`incident.resolved` · `incident.update_overdue` · `task.created` · `task.completed` · `task.reopened`
 
 Webhooks listed in `firstresponder.yaml` receive these events as JSON POSTs:
 
@@ -420,7 +519,8 @@ of the host only.
 - Every incident channel is created by FirstResponder's own bot, so a private
   channel really is private.
 - The bot only invites the people configured for the incident type, plus the
-  declarer and anyone handed the lead. It never pages or messages anyone else.
+  declarer and anyone given a role or a task. It only pages people or opens
+  tickets through workflows you write (PagerDuty, Jira, http.request).
 - When a setup step fails (an invite, a bookmark, Zoom), the failure is posted
   in the channel as a setup note and the rest of the setup still runs.
 
@@ -431,7 +531,8 @@ of the host only.
 - [x] Phase 2: custom fields and forms (10 field types, required and conditional fields)
 - [x] Phase 3: workflows as YAML (triggers, conditions, 8 actions, templates, run log, dry-run)
 - [x] Phase 4: web UI (dashboard, incidents, tasks, retrospectives, settings editor, users), follow-up tasks, redesigned Slack messages and channel topic
-- [ ] Next: scheduled workflows (e.g. every 30 minutes while open), Jira / PagerDuty / email actions, Sign in with Slack, status page, metrics over time
+- [x] Phase 5: single sign-on (Slack, OIDC), audit log, private incidents, alerts from monitoring tools, PagerDuty and Jira actions, scheduled workflows and overdue escalation
+- [ ] Next: regulatory clocks (GDPR, SEC, HIPAA), runbook checklists per type, metrics dashboard, status page, Microsoft Teams
 
 ## Development
 ```

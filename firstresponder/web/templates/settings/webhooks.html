@@ -32,6 +32,7 @@
   <div class="field"><label>Events (none ticked: all)</label><div class="checks">
     {% for e in event_types %}<label class="check"><input type="checkbox" name="event_{{ e }}" {{ 'checked' if edit and e in edit.events }}> <code>{{ e }}</code></label>{% endfor %}
   </div></div>
+  <div class="field"><label class="check"><input type="checkbox" name="include_private" {{ 'checked' if edit and edit.include_private }}> Also send private incidents</label></div>
   <div class="actions"><button class="btn primary">Save webhook</button>{% if edit %}<a class="btn" href="/settings/webhooks">Cancel</a>{% endif %}</div>
 </form>
 

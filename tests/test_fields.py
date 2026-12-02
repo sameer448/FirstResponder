@@ -144,8 +144,9 @@ class SlackFormTest(unittest.TestCase):
         c = cfg()
         view = forms.build_declare(c, type_slug="security", severity_slug="sev1", next_update_default=NOW)
         ids = [b["block_id"] for b in view["blocks"]]
-        self.assertEqual(ids[-6:], ["cf_affected_systems", "cf_customer_impact", "cf_users_affected",
+        self.assertEqual(ids[-7:-1], ["cf_affected_systems", "cf_customer_impact", "cf_users_affected",
                                     "cf_attack_vector", "cf_detected_at", "cf_ticket"])
+        self.assertEqual(ids[-1], forms.B_PRIVATE)
         self.assertNotIn("cf_root_cause", ids)  # resolve-only
         self.assertNotIn("cf_legal_contact", ids)  # update/resolve only
         blocks = {b["block_id"]: b for b in view["blocks"]}

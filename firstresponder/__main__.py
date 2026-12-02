@@ -2,7 +2,7 @@
 
     python -m firstresponder                       run (Slack bot, webhooks, and the API if enabled)
     python -m firstresponder migrate               bring the database schema up to date
-    python -m firstresponder apikey create NAME [--write]
+    python -m firstresponder apikey create NAME [--write] [--private]
     python -m firstresponder apikey list
     python -m firstresponder apikey revoke NAME
     python -m firstresponder workflows check
@@ -66,6 +66,10 @@ def _config():
         sys.exit(f"{_config_path()}: {exc}")
 
 
+def _audit_file(config):
+    return _config_path().resolve().parent / config.audit.file if config.audit.file else None
+
+
 def _workflows(config):
     from .workflows import WorkflowError, load_workflows
 
@@ -113,10 +117,10 @@ def cmd_apikey(args) -> None:
     repo, now = _repo(), datetime.now(timezone.utc)
     if args.action == "create":
         try:
-            token = create_key(repo, args.name, can_write=args.write, now=now)
+            token = create_key(repo, args.name, can_write=args.write, now=now, can_read_private=args.private)
         except ApiKeyError as exc:
             sys.exit(str(exc))
-        access = "read and write" if args.write else "read-only"
+        access = ("read and write" if args.write else "read-only") + (", private incidents" if args.private else "")
         print(f"Created {access} API key {args.name!r}. Copy it now; it is not shown again:\n\n{token}\n")
     elif args.action == "list":
         for k in repo.api_keys():
@@ -205,6 +209,12 @@ def cmd_run(_args) -> None:
                               events=bus)
     engine = WorkflowEngine(workflows=workflows, service=service)
     bus.subscribe(engine.on_event)
+    from .audit import Audit
+    from .scheduler import Scheduler
+
+    audit = Audit(repo, file=_audit_file(config), log_views=config.audit.log_views)
+    scheduler = Scheduler(service, engine)
+    scheduler.start()
     enabled = [w.id for w in workflows if w.enabled]
     log.info("Loaded %d workflow(s) from %s%s", len(workflows), workflow_dir,
              f": {', '.join(enabled)}" if enabled else "")
@@ -216,6 +226,8 @@ def cmd_run(_args) -> None:
         log.info("Sending events to %d webhook(s): %s", len(targets), ", ".join(targets))
 
     handler = SocketModeHandler(bolt, _require("SLACK_APP_TOKEN"))
+    if config.alert_sources and not config.api.enabled:
+        log.warning("alert_sources are set up, but alerts arrive through the API, which is turned off")
     log.info("FirstResponder is running; try %s in Slack", config.slash_command)
     if not (config.api.enabled or config.web.enabled):
         handler.start()
@@ -233,7 +245,7 @@ def cmd_run(_args) -> None:
                   docs_url="/docs" if config.api.enabled else None, redoc_url=None,
                   openapi_url="/openapi.json" if config.api.enabled else None)
     if config.api.enabled:
-        create_api(service=service, engine=engine, app=app)
+        create_api(service=service, engine=engine, app=app, audit=audit)
     else:
         app.add_api_route("/healthz", lambda: {"ok": True}, include_in_schema=False)
     base = f"http://{config.api.host}:{config.api.port}"
@@ -241,8 +253,10 @@ def cmd_run(_args) -> None:
         from .web import mount_web
 
         runtime = Runtime(config_path=_config_path(), service=service, engine=engine, bus=bus, dispatcher=dispatcher,
-                          zoom_factory=ZoomClient)
-        mount_web(app, runtime=runtime, store=SettingsStore(runtime))
+                          zoom_factory=ZoomClient, audit=audit)
+        mount_web(app, runtime=runtime, store=SettingsStore(runtime), audit=audit)
+        if config.web.sso:
+            log.info("Single sign-on: %s (callback %s/auth/callback)", config.web.sso.issuer, config.web.public_url)
         if not repo.users():
             log.warning("No web UI users yet. Create one: python -m firstresponder user create admin --role admin")
         log.info("Web UI at %s", config.web.public_url or base)
@@ -252,6 +266,7 @@ def cmd_run(_args) -> None:
     try:
         uvicorn.run(app, host=config.api.host, port=config.api.port, log_level="warning")
     finally:
+        scheduler.stop()
         dispatcher.stop()
         handler.close()
 
@@ -269,7 +284,8 @@ def main(argv: list[str] | None = None) -> None:
     key_sub = key.add_subparsers(dest="action", required=True)
     create = key_sub.add_parser("create")
     create.add_argument("name")
-    create.add_argument("--write", action="store_true", help="allow declaring and changing incidents")
+    create.add_argument("--write", action="store_true", help="allow declaring and changing incidents, and alerts")
+    create.add_argument("--private", action="store_true", help="allow seeing private incidents")
     key_sub.add_parser("list")
     revoke = key_sub.add_parser("revoke")
     revoke.add_argument("name")

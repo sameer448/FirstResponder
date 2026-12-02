@@ -8,10 +8,10 @@
     {% for key, label in [('general', 'General'), ('catalog', 'Severities, statuses, roles'), ('types', 'Incident types'), ('fields', 'Custom fields'), ('workflows', 'Workflows')] %}
     <a href="/settings/{{ key }}" class="{{ 'on' if section == key }}">{{ label }}</a>{% endfor %}
     <div class="label">Integrations</div>
-    {% for key, label in [('webhooks', 'Webhooks'), ('apikeys', 'API keys')] %}
+    {% for key, label in [('alerts', 'Alert sources'), ('webhooks', 'Webhooks'), ('apikeys', 'API keys')] %}
     <a href="/settings/{{ key }}" class="{{ 'on' if section == key }}">{{ label }}</a>{% endfor %}
     <div class="label">Access and audit</div>
-    {% for key, label in [('users', 'Users'), ('history', 'History'), ('yaml', 'Edit as YAML')] %}
+    {% for key, label in [('users', 'Users and sign-in'), ('audit', 'Audit log'), ('history', 'Settings history'), ('yaml', 'Edit as YAML')] %}
     <a href="/settings/{{ key }}" class="{{ 'on' if section == key }}">{{ label }}</a>{% endfor %}
   </nav>
   <div>{% block settings %}{% endblock %}</div>

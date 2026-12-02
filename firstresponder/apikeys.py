@@ -22,7 +22,7 @@ def _hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def create_key(repo, name: str, *, can_write: bool, now: datetime) -> str:
+def create_key(repo, name: str, *, can_write: bool, now: datetime, can_read_private: bool = False) -> str:
     if not _NAME.match(name or ""):
         raise ApiKeyError("Key names are 1-24 lowercase letters, numbers or hyphens, e.g. siem-export")
     if any(k.name == name for k in repo.api_keys()):
@@ -31,7 +31,8 @@ def create_key(repo, name: str, *, can_write: bool, now: datetime) -> str:
         token = PREFIX + secrets.token_urlsafe(32)
         prefix = token[len(PREFIX):len(PREFIX) + 8]
         if repo.api_key_by_prefix(prefix) is None:
-            repo.add_api_key(name=name, prefix=prefix, key_hash=_hash(token), can_write=can_write, at=now)
+            repo.add_api_key(name=name, prefix=prefix, key_hash=_hash(token), can_write=can_write, at=now,
+                             can_read_private=can_read_private)
             return token
     raise ApiKeyError("Could not generate a unique key; try again")
 

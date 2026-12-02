@@ -91,6 +91,10 @@ custom_fields:
     type: textarea
     forms: [resolve]
     required: true
+  - slug: jira_issue          # filled in by examples/workflows/jira-follow-ups.yaml
+    name: Jira issue
+    type: text
+    forms: [update, resolve]
 
 # Folder of workflow YAML files, relative to this file (see README "Workflows"
 # and examples/workflows/).
@@ -107,8 +111,36 @@ api:
 # Create an account first: python -m firstresponder user create admin --role admin
 web:
   enabled: false
-  public_url:               # e.g. https://firstresponder.example.com (adds links from Slack)
+  public_url:               # e.g. https://firstresponder.example.com (adds links from Slack; needed for SSO)
   session_hours: 12
+  # Single sign-on (see README). The client secret goes in .env.
+  # sso:
+  #   provider: slack       # or oidc with issuer: https://...
+  #   client_id: "1234.5678"
+  #   client_secret_env: SSO_CLIENT_SECRET
+  #   allowed_domains: [example.com]
+  #   default_role: viewer
+  #   admins: [you@example.com]
+  # password_login: true    # keep local accounts as a break-glass way in
+
+# Audit log: also append every entry to this file (next to this config) for a SIEM.
+audit:
+  # file: audit.jsonl
+  log_views: true
+
+# An update this many minutes late fires incident.update_overdue and a note in the channel.
+update_overdue_minutes: 5
+
+# Monitoring tools POST alerts to /api/v1/alerts/<name> (write API key); see README.
+alert_sources: []
+#  - name: grafana
+#    lead: U0123ONCALL
+#    type: infrastructure
+#    severity: "{% if alert.commonLabels.severity == 'critical' %}sev1{% else %}sev3{% endif %}"
+#    title: "{{ alert.title }}"
+#    dedup_key: "{{ alert.groupKey }}"
+#    declare_when: "{{ alert.status == 'firing' }}"
+#    resolve_when: "{{ alert.status == 'resolved' }}"
 
 # Outbound webhooks: every incident event is POSTed, signed with HMAC-SHA256.
 # The secret is read from the environment variable named in secret_env.
@@ -118,6 +150,7 @@ webhooks: []
 #    url: https://siem.example.com/firstresponder
 #    secret_env: WEBHOOK_SIEM_SECRET
 #    events: [incident.declared, incident.severity_changed, incident.resolved]
+#    include_private: false   # private incidents are not sent unless true
 
 # invite_users: Slack user IDs (U...) or email addresses.
 # invite_groups: Slack user group handles or IDs (S...). Needs a paid Slack plan.
@@ -146,3 +179,6 @@ incident_types:
   infrastructure:
     name: Infrastructure
     zoom: false
+  insider:
+    name: Insider threat
+    private: true             # always private: channel named by ID, no announcement, hidden in the web UI

@@ -8,11 +8,12 @@ served at /docs while the API is running."""
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime, timezone
 from typing import Any, Callable, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
@@ -35,6 +36,7 @@ class DeclareIn(BaseModel):
     next_steps: str = Field("", max_length=2000)
     next_update_at: datetime
     lead: str = Field(description="Slack user ID of the person who will lead the incident, e.g. U0123ABCD")
+    private: bool = Field(False, description="Keep it off the dashboard, announcements and webhooks")
     custom_fields: dict[str, Any] = Field(default_factory=dict, description="slug -> value; see GET /api/v1/config")
 
 
@@ -77,7 +79,7 @@ def _aware(value: datetime) -> datetime:
 
 
 def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None = None, engine=None,
-               app: FastAPI | None = None) -> FastAPI:
+               app: FastAPI | None = None, audit=None) -> FastAPI:
     """Settings are read from service.config on every request, so changes
     saved in the web UI apply to the API at once."""
     repo = service.repo
@@ -89,16 +91,28 @@ def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None
             return getattr(service.config, name)
 
     config = _Live()
+    if audit is None:
+        from .audit import NullAudit
+
+        audit = NullAudit()
+    from .alerts import AlertError, AlertIntake
+
+    intake = AlertIntake(service, clock=clock)
     bearer = HTTPBearer(auto_error=False)
 
     def require(write: bool):
-        def check(creds: HTTPAuthorizationCredentials | None = Depends(bearer)):
+        def check(request: Request, creds: HTTPAuthorizationCredentials | None = Depends(bearer)):
             key = verify_key(repo, creds.credentials if creds else None, now=clock())
+            ip = request.client.host if request.client else ""
+            what = f"api.{request.method.lower()}"
             if key is None:
+                audit.record("api:unknown", what, request.url.path, ip=ip, outcome="denied")
                 raise HTTPException(401, "Missing, invalid or revoked API key",
                                     headers={"WWW-Authenticate": "Bearer"})
             if write and not key.can_write:
+                audit.record(f"api:{key.name}", what, request.url.path, ip=ip, outcome="denied")
                 raise HTTPException(403, "This API key is read-only")
+            audit.record(f"api:{key.name}", what, request.url.path, ip=ip)
             return key
         return check
 
@@ -107,9 +121,12 @@ def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None
     def actor(key) -> str:
         return f"api:{key.name}"
 
-    def load(incident_id: int):
+    def visible(inc, key) -> bool:
+        return inc is not None and (not inc.is_private or key.can_read_private)
+
+    def load(incident_id: int, key):
         inc = repo.get(incident_id)
-        if inc is None:
+        if not visible(inc, key):  # private incidents do not exist for keys without private access
             raise HTTPException(404, "No such incident")
         return inc
 
@@ -163,16 +180,16 @@ def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None
     def list_incidents(state: Literal["open", "resolved", "all"] = "all", limit: int = Query(50, ge=1, le=200),
                        before_id: int | None = None, key=Depends(reader)):
         rows = repo.list_incidents(state=state, limit=limit, before_id=before_id)
-        return {"incidents": [show(r) for r in rows],
+        return {"incidents": [show(r) for r in rows if visible(r, key)],
                 "next_before_id": rows[-1].id if len(rows) == limit else None}
 
     @app.get("/api/v1/incidents/{incident_id}")
     def get_incident(incident_id: int, key=Depends(reader)):
-        return {"incident": show(load(incident_id))}
+        return {"incident": show(load(incident_id, key))}
 
     @app.get("/api/v1/incidents/{incident_id}/timeline")
     def get_timeline(incident_id: int, key=Depends(reader)):
-        load(incident_id)
+        load(incident_id, key)
         return {"timeline": [{"at": e.at.isoformat(), "kind": e.kind, "actor": e.actor, "text": e.text}
                              for e in repo.events(incident_id)]}
 
@@ -180,7 +197,10 @@ def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None
     def list_events(after: int = 0, limit: int = Query(100, ge=1, le=500), incident_id: int | None = None,
                     key=Depends(reader)):
         rows = repo.events_after(after, limit, incident_id)
-        return {"events": [payload_from_stored(e) for e in rows], "next_after": rows[-1].id if rows else after}
+        out = [payload_from_stored(e) for e in rows]
+        if not key.can_read_private:
+            out = [e for e in out if not (e.get("incident") or {}).get("private")]
+        return {"events": out, "next_after": rows[-1].id if rows else after}
 
     @app.get("/api/v1/workflows")
     def list_workflows(key=Depends(reader)):
@@ -193,7 +213,8 @@ def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None
     @app.get("/api/v1/workflow_runs")
     def list_runs(incident_id: int | None = None, workflow_id: str | None = None,
                   limit: int = Query(50, ge=1, le=200), key=Depends(reader)):
-        rows = repo.runs(incident_id=incident_id, workflow_id=workflow_id, limit=limit)
+        rows = [r for r in repo.runs(incident_id=incident_id, workflow_id=workflow_id, limit=limit)
+                if r.incident_id is None or visible(repo.get(r.incident_id), key)]
         return {"runs": [
             {"id": r.id, "workflow_id": r.workflow_id, "trigger": r.trigger, "event_id": r.event_id,
              "incident_id": r.incident_id, "triggered_by": r.actor, "status": r.status, "steps": r.steps,
@@ -211,13 +232,13 @@ def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None
             raise HTTPException(422, "next_update_at must be in the future")
         values = fields.apply({}, check_fields("declare", body.type, body.severity, body.custom_fields, None))
         decl = Declaration(body.name.strip(), body.summary, body.type, body.severity, body.current_status,
-                           body.next_steps, when, values)
+                           body.next_steps, when, values, body.private)
         inc = run(lambda: service.declare(decl, body.lead, actor=actor(key)))
         return {"incident": show(repo.get(inc.id))}
 
     @app.post("/api/v1/incidents/{incident_id}/updates")
     def post_update(incident_id: int, body: UpdateIn, key=Depends(writer)):
-        inc = load(incident_id)
+        inc = load(incident_id, key)
         check_slug("status", body.status, lambda s: next((c for c in config.statuses if c.slug == s), None))
         check_slug("severity", body.severity, config.severity)
         when = _aware(body.next_update_at)
@@ -237,13 +258,13 @@ def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None
 
     @app.post("/api/v1/incidents/{incident_id}/notes", status_code=201)
     def add_note(incident_id: int, body: NoteIn, key=Depends(writer)):
-        load(incident_id)
+        load(incident_id, key)
         run(lambda: service.add_note(incident_id, body.text, actor(key)))
         return {"ok": True}
 
     @app.post("/api/v1/incidents/{incident_id}/roles")
     def assign_roles(incident_id: int, body: RolesIn, key=Depends(writer)):
-        inc = load(incident_id)
+        inc = load(incident_id, key)
         check_user(body.lead, "lead")
         for slug, user in body.roles.items():
             if slug not in {r.slug for r in config.roles}:
@@ -256,17 +277,19 @@ def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None
 
     @app.get("/api/v1/incidents/{incident_id}/tasks")
     def list_tasks(incident_id: int, key=Depends(reader)):
-        load(incident_id)
+        load(incident_id, key)
         return {"tasks": [task_dict(t) for t in repo.tasks(incident_id)]}
 
     @app.get("/api/v1/tasks")
     def all_tasks(state: Literal["open", "done", "all"] = "open", assignee: str | None = None,
                   limit: int = Query(200, ge=1, le=1000), key=Depends(reader)):
-        return {"tasks": [task_dict(t) for t in repo.tasks(state=state, assignee=assignee, limit=limit)]}
+        rows = repo.tasks(state=state, assignee=assignee, limit=limit)
+        hidden = {i.id for i in repo.list_incidents(limit=100000) if i.is_private} if not key.can_read_private else set()
+        return {"tasks": [task_dict(t) for t in rows if t.incident_id not in hidden]}
 
     @app.post("/api/v1/incidents/{incident_id}/tasks", status_code=201)
     def add_task(incident_id: int, body: TaskIn, key=Depends(writer)):
-        load(incident_id)
+        load(incident_id, key)
         check_user(body.assignee, "assignee")
         due = _aware(body.due_at) if body.due_at else None
         task = run(lambda: service.add_task(incident_id, body.title, actor(key), assignee=body.assignee, due_at=due))
@@ -274,7 +297,8 @@ def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None
 
     @app.patch("/api/v1/tasks/{task_id}")
     def patch_task(task_id: int, body: TaskPatch, key=Depends(writer)):
-        if repo.task(task_id) is None:
+        task = repo.task(task_id)
+        if task is None or not visible(repo.get(task.incident_id), key):
             raise HTTPException(404, "No such task")
         return {"task": task_dict(run(lambda: service.set_task_done(task_id, body.done, actor(key))))}
 
@@ -282,13 +306,32 @@ def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None
     def get_retro(incident_id: int, key=Depends(reader)):
         from . import retro
 
-        inc = load(incident_id)
+        inc = load(incident_id, key)
         return retro.build(inc, config=service.config, roles=repo.roles(inc.id), events=repo.events(inc.id),
                            tasks=repo.tasks(inc.id), person=lambda u: u or "unassigned", now=clock())
 
+    @app.post("/api/v1/alerts/{source}", status_code=202)
+    async def receive_alert(source: str, request: Request, key=Depends(writer)):
+        """For monitoring tools: the JSON body is the alert. See alert_sources in the README."""
+        from starlette.concurrency import run_in_threadpool
+
+        body = await request.body()
+        if len(body) > 256 * 1024:
+            raise HTTPException(413, "Alerts can be at most 256 KB")
+        try:
+            payload = json.loads(body or b"{}")
+        except ValueError:
+            raise HTTPException(422, "The body must be JSON") from None
+        try:
+            return await run_in_threadpool(intake.receive, source, payload, actor=f"alert:{source}")
+        except KeyError:
+            raise HTTPException(404, f"No alert source called {source!r}; add it under alert_sources") from None
+        except AlertError as exc:
+            raise HTTPException(422, str(exc)) from None
+
     @app.post("/api/v1/incidents/{incident_id}/resolve")
     def resolve(incident_id: int, body: ResolveIn, key=Depends(writer)):
-        inc = load(incident_id)
+        inc = load(incident_id, key)
         if not inc.is_open:
             raise HTTPException(409, f"{config.identifier_prefix}-{inc.id} is already resolved.")
         changes = check_fields("resolve", inc.type_slug, inc.severity_slug, body.custom_fields, inc.custom_fields)

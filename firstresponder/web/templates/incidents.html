@@ -30,7 +30,7 @@
     {% for inc in rows %}
     <tr>
       <td class="id"><a href="/incidents/{{ inc.id }}">{{ ident(inc) }}</a></td>
-      <td><a href="/incidents/{{ inc.id }}">{{ inc.name }}</a></td>
+      <td><a href="/incidents/{{ inc.id }}">{{ inc.name }}</a>{% if inc.is_private %} <span class="badge warn">Private</span>{% endif %}</td>
       <td>{{ sev(inc.severity_slug) }}</td>
       <td>{{ status(inc) }}</td>
       <td>{{ type_name(inc.type_slug) }}</td>
