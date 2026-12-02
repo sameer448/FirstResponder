@@ -1,0 +1,32 @@
+{% extends "settings/_layout.html" %}
+{% from "macros.html" import csrf_field with context %}
+{% block settings %}
+<form class="card" method="post" action="/settings/workflows/{{ name }}">
+  {{ csrf_field() }}
+  <h2>{{ 'New workflow file' if new else name }}</h2>
+  {% if result and result.error %}<div class="flash error">{{ result.error }}</div>{% endif %}
+  {% if result and result.ok %}<div class="flash">{{ result.ok }}</div>{% endif %}
+  {% if new %}
+  <div class="field"><label for="fn">File name</label><input id="fn" type="text" name="filename" required placeholder="sev1-escalation.yaml"></div>
+  {% endif %}
+  <div class="field"><textarea class="code" name="text" spellcheck="false">{{ text }}</textarea>
+    <div class="help">Triggers: {{ triggers | join(', ') }}. Actions: {{ actions | join(', ') }}. See the README for the full reference.</div></div>
+  <div class="actions">
+    <button class="btn primary" name="do" value="save">Save and load</button>
+    <button class="btn" name="do" value="check">Check only</button>
+    <span class="muted small">Test against</span>
+    <select name="incident" class="grow">
+      {% for inc in incidents %}<option value="{{ inc.id }}">{{ ident(inc) }}: {{ inc.name | truncate(40) }}</option>{% else %}<option value="">No incidents yet</option>{% endfor %}
+    </select>
+    <button class="btn" name="do" value="test">Dry run</button>
+    <a class="btn" href="/settings/workflows">Back</a>
+  </div>
+</form>
+{% if result and result.tests %}
+<div class="card">
+  <h2>Dry run</h2>
+  <p class="muted">What would happen. Nothing was sent.</p>
+  {% for t in result.tests %}<h3><code>{{ t.id }}</code></h3><pre class="out">{{ t.result }}</pre>{% endfor %}
+</div>
+{% endif %}
+{% endblock %}

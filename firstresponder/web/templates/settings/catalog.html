@@ -1,0 +1,34 @@
+{% extends "settings/_layout.html" %}
+{% from "macros.html" import csrf_field with context %}
+{% block settings %}
+{% for kind, title, help, items, has_emoji in lists %}
+<form class="card" method="post" action="/settings/catalog/{{ kind }}">
+  {{ csrf_field() }}
+  <h2>{{ title }}</h2>
+  <p class="muted">{{ help }} The slug is stored on incidents and used by workflows; keep it when renaming.</p>
+  <table class="rows" id="rows-{{ kind }}">
+    <thead><tr><th>Name</th><th>Slug</th>{% if has_emoji %}<th>Slack emoji</th>{% endif %}<th></th></tr></thead>
+    <tbody>
+    {% for c in items %}
+    <tr>
+      <td><input type="text" name="name" value="{{ c.name }}" required></td>
+      <td><input type="text" name="slug" value="{{ c.slug }}"></td>
+      {% if has_emoji %}<td><input type="text" name="emoji" value="{{ c.emoji }}" placeholder=":red_circle:"></td>{% else %}<input type="hidden" name="emoji" value="">{% endif %}
+      <td class="right nowrap"><button class="btn small" data-up-row title="Move up">↑</button>
+        <button class="btn small" data-down-row title="Move down">↓</button>
+        <button class="btn small danger" data-del-row>Remove</button></td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <template id="rows-{{ kind }}-tpl">
+    <tr><td><input type="text" name="name" required></td><td><input type="text" name="slug" placeholder="from the name"></td>
+      {% if has_emoji %}<td><input type="text" name="emoji" placeholder=":large_blue_circle:"></td>{% else %}<input type="hidden" name="emoji" value="">{% endif %}
+      <td class="right nowrap"><button class="btn small" data-up-row>↑</button> <button class="btn small" data-down-row>↓</button>
+        <button class="btn small danger" data-del-row>Remove</button></td></tr>
+  </template>
+  <div class="actions"><button class="btn small" data-add-row="rows-{{ kind }}">+ Add</button>
+    <span class="grow"></span><button class="btn primary">Save {{ title | lower }}</button></div>
+</form>
+{% endfor %}
+{% endblock %}

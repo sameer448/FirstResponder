@@ -1,0 +1,39 @@
+{% extends "settings/_layout.html" %}
+{% from "macros.html" import csrf_field with context %}
+{% block settings %}
+<div class="card flush">
+  <h2 class="pad">Workflows <a class="btn small primary" href="/settings/workflows/new">+ New workflow file</a></h2>
+  <p class="muted pad">YAML files in <code>{{ directory }}</code>. Saving a file checks every workflow first and loads them at once.</p>
+  {% if workflows %}
+  <table>
+    <thead><tr><th>Workflow</th><th>Triggers</th><th>Steps</th><th>Last run</th><th>File</th><th></th></tr></thead>
+    <tbody>
+    {% for w in workflows %}
+    {% set last = last_runs.get(w.id) %}
+    <tr>
+      <td><strong>{{ w.name }}</strong><div class="small muted"><code>{{ w.id }}</code>{% if w.once_per_incident %} · once per incident{% endif %}</div></td>
+      <td class="small">{{ w.triggers | join(', ') }}</td>
+      <td class="small">{% for s in w.steps %}<div>{{ s.action }}</div>{% endfor %}</td>
+      <td class="small nowrap">{% if last %}<span class="badge {{ 'done' if last.status == 'succeeded' else ('warn' if last.status in ('partial', 'running') else 'open') }}">{{ last.status }}</span> {{ last.started_at | ago }}{% else %}<span class="muted">never</span>{% endif %}</td>
+      <td class="small"><a href="/settings/workflows/{{ w.source }}">{{ w.source }}</a></td>
+      <td class="right nowrap">
+        <form class="inline" method="post" action="/settings/workflows/{{ w.source }}/toggle">{{ csrf_field() }}
+          <input type="hidden" name="id" value="{{ w.id }}"><input type="hidden" name="enabled" value="{{ '0' if w.enabled else '1' }}">
+          <button class="btn small {{ '' if w.enabled else 'primary' }}">{{ 'Disable' if w.enabled else 'Enable' }}</button></form>
+      </td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<div class="empty">No workflows yet. Start from an example in <code>examples/workflows/</code> or create one here.</div>{% endif %}
+</div>
+{% if files %}
+<div class="card">
+  <h2>Files</h2>
+  {% for name in files %}
+  <div class="row mb"><div class="grow"><a href="/settings/workflows/{{ name }}"><code>{{ name }}</code></a></div>
+    <form class="inline" method="post" action="/settings/workflows/{{ name }}/delete" data-confirm="Delete {{ name }}? You can restore it from History.">{{ csrf_field() }}<button class="btn small danger">Delete</button></form></div>
+  {% endfor %}
+</div>
+{% endif %}
+{% endblock %}

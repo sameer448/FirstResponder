@@ -1,6 +1,6 @@
 """Incident events. Every change to an incident is published here once: it is
 stored in the event log, queued for each subscribed webhook, and handed to
-in-process subscribers (workflows will subscribe in Phase 3)."""
+in-process subscribers (the workflow engine)."""
 
 from __future__ import annotations
 
@@ -20,9 +20,13 @@ ROLES_CHANGED = "incident.roles_changed"
 NOTE_ADDED = "incident.note_added"
 CUSTOM_FIELD_CHANGED = "incident.custom_field_changed"
 RESOLVED = "incident.resolved"
+TASK_CREATED = "task.created"
+TASK_COMPLETED = "task.completed"
+TASK_REOPENED = "task.reopened"
 
 EVENT_TYPES = (DECLARED, CHANNEL_CREATED, UPDATED, STATUS_CHANGED, SEVERITY_CHANGED, LEAD_CHANGED,
-               ROLES_CHANGED, NOTE_ADDED, CUSTOM_FIELD_CHANGED, RESOLVED)
+               ROLES_CHANGED, NOTE_ADDED, CUSTOM_FIELD_CHANGED, RESOLVED, TASK_CREATED, TASK_COMPLETED,
+               TASK_REOPENED)
 
 
 def _iso(value: datetime | None) -> str | None:

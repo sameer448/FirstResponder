@@ -1,0 +1,40 @@
+{% extends "settings/_layout.html" %}
+{% from "macros.html" import csrf_field with context %}
+{% block settings %}
+<div class="card flush">
+  <h2 class="pad">Users</h2>
+  <table>
+    <thead><tr><th>User</th><th>Role</th><th>Last sign-in</th><th></th></tr></thead>
+    <tbody>
+    {% for u in users %}
+    <tr>
+      <td><strong>{{ u.username }}</strong>{% if u.id == user.id %} <span class="badge plain">you</span>{% endif %}{% if u.disabled %} <span class="badge open">disabled</span>{% endif %}</td>
+      <td>
+        <form class="inline" method="post" action="/settings/users/{{ u.id }}">{{ csrf_field() }}<input type="hidden" name="do" value="role">
+          <select name="role">{% for r in roles %}<option {{ 'selected' if u.role == r }}>{{ r }}</option>{% endfor %}</select>
+          <button class="btn small">Set</button></form>
+      </td>
+      <td class="small muted">{{ u.last_login_at | local if u.last_login_at else 'never' }}</td>
+      <td class="right nowrap">
+        <form class="inline" method="post" action="/settings/users/{{ u.id }}" data-confirm="Give {{ u.username }} a new random password?">{{ csrf_field() }}<input type="hidden" name="do" value="reset"><button class="btn small">Reset password</button></form>
+        {% if u.id != user.id %}
+        <form class="inline" method="post" action="/settings/users/{{ u.id }}">{{ csrf_field() }}<input type="hidden" name="do" value="{{ 'enable' if u.disabled else 'disable' }}"><button class="btn small {{ '' if u.disabled else 'danger' }}">{{ 'Enable' if u.disabled else 'Disable' }}</button></form>
+        {% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+<form class="card" method="post" action="/settings/users">
+  {{ csrf_field() }}
+  <h2>Add a user</h2>
+  <div class="row">
+    <div class="grow field"><label for="un">User name</label><input id="un" type="text" name="username" required placeholder="alex"></div>
+    <div class="grow field"><label for="ur">Role</label><select id="ur" name="role">{% for r in roles %}<option {{ 'selected' if r == 'responder' }}>{{ r }}</option>{% endfor %}</select></div>
+    <div class="grow field"><label for="up">Password</label><input id="up" type="password" name="password" autocomplete="new-password" placeholder="leave empty to generate one"></div>
+    <div class="field"><button class="btn primary">Add user</button></div>
+  </div>
+  <dl class="kv small">{% for r in roles %}<dt>{{ r }}</dt><dd>{{ role_help[r] }}</dd>{% endfor %}</dl>
+</form>
+{% endblock %}

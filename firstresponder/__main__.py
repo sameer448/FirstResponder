@@ -7,6 +7,10 @@
     python -m firstresponder apikey revoke NAME
     python -m firstresponder workflows check
     python -m firstresponder workflows dry-run WORKFLOW_ID --incident N [--trigger EVENT]
+    python -m firstresponder user create NAME [--role admin|responder|viewer] [--generate]
+    python -m firstresponder user list
+    python -m firstresponder user passwd NAME [--generate]
+    python -m firstresponder user disable NAME | enable NAME
 
 Slack uses Socket Mode: FirstResponder connects out to Slack, so it needs no
 public URL. Reads KEY=VALUE lines from .env in the current folder; variables
@@ -125,6 +129,57 @@ def cmd_apikey(args) -> None:
         print(f"Revoked {args.name!r}.")
 
 
+def _ask_password(username: str, generate: bool) -> tuple[str, bool]:
+    import getpass
+    import secrets
+
+    if generate:
+        return secrets.token_urlsafe(15), True
+    first = getpass.getpass(f"Password for {username} (at least 12 characters): ")
+    if getpass.getpass("Again: ") != first:
+        sys.exit("The passwords did not match.")
+    return first, False
+
+
+def cmd_user(args) -> None:
+    from .web import auth
+
+    repo, now = _repo(), datetime.now(timezone.utc)
+    if args.action == "list":
+        for u in repo.users():
+            state = "disabled" if u.disabled else "active"
+            last = f"{u.last_login_at:%Y-%m-%d %H:%M}" if u.last_login_at else "never"
+            print(f"{u.username:<24} {u.role:<10} {state:<9} last sign-in {last}")
+        if not repo.users():
+            print("No web UI users. Create one: python -m firstresponder user create admin --role admin")
+        return
+    name = args.name.strip().lower()
+    if args.action == "create":
+        password, generated = _ask_password(name, args.generate)
+        try:
+            auth.create_user(repo, name, password, args.role, now=now)
+        except auth.AuthError as exc:
+            sys.exit(str(exc))
+        print(f"Created {args.role} {name}." + (f" Password (shown once): {password}" if generated else ""))
+        return
+    user = repo.user_by_name(name)
+    if user is None:
+        sys.exit(f"No user called {name}")
+    if args.action == "passwd":
+        password, generated = _ask_password(name, args.generate)
+        try:
+            auth.set_password(repo, user, password)
+        except auth.AuthError as exc:
+            sys.exit(str(exc))
+        print(f"Password changed; {name} was signed out everywhere."
+              + (f" New password (shown once): {password}" if generated else ""))
+    elif args.action in ("disable", "enable"):
+        repo.update_user(user.id, disabled=args.action == "disable")
+        if args.action == "disable":
+            repo.delete_sessions(user_id=user.id)
+        print(f"{name} is {args.action}d.")
+
+
 def cmd_run(_args) -> None:
     from slack_bolt import App
     from slack_bolt.adapter.socket_mode import SocketModeHandler
@@ -162,19 +217,40 @@ def cmd_run(_args) -> None:
 
     handler = SocketModeHandler(bolt, _require("SLACK_APP_TOKEN"))
     log.info("FirstResponder is running; try %s in Slack", config.slash_command)
-    if not config.api.enabled:
+    if not (config.api.enabled or config.web.enabled):
         handler.start()
         return
 
     import uvicorn
+    from fastapi import FastAPI
 
+    from . import __version__
     from .api import create_api
+    from .runtime import Runtime
+    from .settings_store import SettingsStore
 
+    app = FastAPI(title="FirstResponder API", version=__version__,
+                  docs_url="/docs" if config.api.enabled else None, redoc_url=None,
+                  openapi_url="/openapi.json" if config.api.enabled else None)
+    if config.api.enabled:
+        create_api(service=service, engine=engine, app=app)
+    else:
+        app.add_api_route("/healthz", lambda: {"ok": True}, include_in_schema=False)
+    base = f"http://{config.api.host}:{config.api.port}"
+    if config.web.enabled:
+        from .web import mount_web
+
+        runtime = Runtime(config_path=_config_path(), service=service, engine=engine, bus=bus, dispatcher=dispatcher,
+                          zoom_factory=ZoomClient)
+        mount_web(app, runtime=runtime, store=SettingsStore(runtime))
+        if not repo.users():
+            log.warning("No web UI users yet. Create one: python -m firstresponder user create admin --role admin")
+        log.info("Web UI at %s", config.web.public_url or base)
+    if config.api.enabled:
+        log.info("API at %s/api/v1 (docs at %s/docs)", base, base)
     handler.connect()
-    log.info("API listening on http://%s:%d (docs at /docs)", config.api.host, config.api.port)
     try:
-        uvicorn.run(create_api(service=service, engine=engine), host=config.api.host, port=config.api.port,
-                    log_level="warning")
+        uvicorn.run(app, host=config.api.host, port=config.api.port, log_level="warning")
     finally:
         dispatcher.stop()
         handler.close()
@@ -204,9 +280,23 @@ def main(argv: list[str] | None = None) -> None:
     dry.add_argument("workflow")
     dry.add_argument("--incident", type=int, required=True)
     dry.add_argument("--trigger", help="event type to pretend triggered it (default: its first trigger)")
+    usr = sub.add_parser("user", help="manage web UI accounts")
+    usr_sub = usr.add_subparsers(dest="action", required=True)
+    u_create = usr_sub.add_parser("create")
+    u_create.add_argument("name")
+    u_create.add_argument("--role", default="responder", choices=("admin", "responder", "viewer"))
+    u_create.add_argument("--generate", action="store_true", help="generate a password and print it once")
+    usr_sub.add_parser("list")
+    u_pw = usr_sub.add_parser("passwd")
+    u_pw.add_argument("name")
+    u_pw.add_argument("--generate", action="store_true")
+    for verb in ("disable", "enable"):
+        usr_sub.add_parser(verb).add_argument("name")
     args = parser.parse_args(argv)
 
-    if args.command == "apikey":
+    if args.command == "user":
+        cmd_user(args)
+    elif args.command == "apikey":
         cmd_apikey(args)
     elif args.command == "workflows":
         cmd_workflows(args)

@@ -1,0 +1,29 @@
+{% extends "settings/_layout.html" %}
+{% from "macros.html" import csrf_field, link_rows with context %}
+{% block settings %}
+<form class="card" method="post" action="/settings/types/{{ t.slug if t else 'new' }}">
+  {{ csrf_field() }}
+  <h2>{{ 'Edit ' ~ t.name if t else 'New incident type' }}</h2>
+  <div class="row">
+    <div class="grow field"><label for="n">Name</label><input id="n" type="text" name="name" value="{{ t.name if t }}" required placeholder="Phishing"></div>
+    <div class="grow field"><label for="s">Slug</label>
+      {% if t %}<input id="s" type="text" value="{{ t.slug }}" disabled>{% else %}<input id="s" type="text" name="slug" required placeholder="phishing">{% endif %}
+      <div class="help">Stored on incidents; cannot be changed later.</div></div>
+    <div class="grow field"><label for="c">Channel name part</label><input id="c" type="text" name="channel_slug" value="{{ t.channel_slug if t and t.channel_slug != t.slug }}" placeholder="same as the slug">
+      <div class="help">ir-2026-12-02-<strong>this</strong>-incident-name</div></div>
+  </div>
+  <div class="row">
+    <div class="grow field"><label for="iu">Invite these people</label>
+      <textarea id="iu" name="invite_users" placeholder="U0123ABCD&#10;oncall@example.com">{{ t.invite_users | join('\n') if t }}</textarea>
+      <div class="help">One per line: Slack user IDs (U…) or email addresses.</div></div>
+    <div class="grow field"><label for="ig">Invite these user groups</label>
+      <textarea id="ig" name="invite_groups" placeholder="secops-oncall">{{ t.invite_groups | join('\n') if t }}</textarea>
+      <div class="help">Slack user group handles or IDs (S…). Needs a paid Slack plan.</div></div>
+  </div>
+  <div class="field"><label class="check"><input type="checkbox" name="zoom" {{ 'checked' if not t or t.zoom }}> Create a Zoom bridge (when Zoom is turned on)</label></div>
+  <h3>Bookmarks</h3>
+  <p class="muted small">Playbooks and references for this type, added to the channel next to the default bookmarks.</p>
+  {{ link_rows('bookmarks', t.bookmarks if t else []) }}
+  <div class="actions"><button class="btn primary">Save</button><a class="btn" href="/settings/types">Cancel</a></div>
+</form>
+{% endblock %}

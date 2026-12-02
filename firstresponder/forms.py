@@ -11,6 +11,10 @@ from .config import Config
 from .db import Incident
 
 DECLARE, UPDATE, RESOLVE, ROLES, NOTE = "fr_declare", "fr_update", "fr_resolve", "fr_roles", "fr_note"
+TASKS = "fr_tasks"
+B_TASK_TITLE, B_TASK_ASSIGNEE, B_TASK_DUE = "task_title", "task_assignee", "task_due"
+TASK_LIST_PREFIX = "tasks_"
+TASKS_SHOWN = 50
 B_NOTE = "note"
 LEAD_BLOCK = "role_lead"
 ACTION = "value"
@@ -160,6 +164,83 @@ def parse_roles(values: dict, config: Config) -> tuple[dict[str, str | None] | N
     out: dict[str, str | None] = {"lead": lead}
     out.update({r.slug: user(f"role_{r.slug}") for r in config.roles})
     return out, {}
+
+
+def _task_option(task) -> dict:
+    bits = []
+    if task.assignee:
+        bits.append(f"<@{task.assignee}>" if task.assignee[:1] in "UW" else task.assignee)
+    if task.due_at:
+        bits.append(f"due {task.due_at:%b %d}")
+    option = {"text": {"type": "mrkdwn", "text": _escape(task.title)[:75]}, "value": str(task.id)}
+    if bits:
+        option["description"] = {"type": "mrkdwn", "text": " · ".join(bits)[:75]}
+    return option
+
+
+def _escape(text: str) -> str:
+    return (text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def build_tasks(inc: Incident, tasks, identifier: str) -> dict:
+    """Tick tasks off and add a new one, in one form. Shows open tasks first."""
+    ordered = [t for t in tasks if not t.is_done] + [t for t in tasks if t.is_done]
+    shown = ordered[:TASKS_SHOWN]
+    blocks: list[dict] = []
+    if shown:
+        done = sum(1 for t in tasks if t.is_done)
+        blocks.append({"type": "section", "text": {"type": "mrkdwn",
+                       "text": f"*{identifier}*: {done} of {len(tasks)} tasks done. Tick the ones that are finished."}})
+        for i in range(0, len(shown), 10):
+            chunk = shown[i:i + 10]
+            element = {"type": "checkboxes", "options": [_task_option(t) for t in chunk]}
+            ticked = [_task_option(t) for t in chunk if t.is_done]
+            if ticked:
+                element["initial_options"] = ticked
+            blocks.append(_input(f"{TASK_LIST_PREFIX}{i // 10}", "Tasks" if i == 0 else " ", element, optional=True))
+        if len(ordered) > len(shown):
+            blocks.append({"type": "context", "elements": [{"type": "mrkdwn",
+                           "text": f"{len(ordered) - len(shown)} older finished tasks are not shown."}]})
+        blocks.append({"type": "divider"})
+    blocks += [
+        {"type": "header", "text": {"type": "plain_text", "text": "Add a task"}},
+        _input(B_TASK_TITLE, "Task", _text(max_length=300), optional=True,
+               hint="e.g. Rotate the leaked API key"),
+        _input(B_TASK_ASSIGNEE, "Owner", {"type": "users_select",
+               "placeholder": {"type": "plain_text", "text": "Pick a person"}}, optional=True),
+        _input(B_TASK_DUE, "Due", {"type": "datepicker"}, optional=True),
+    ]
+    import json
+
+    metadata = json.dumps({"incident": inc.id, "shown": [t.id for t in shown]})
+    return _modal(TASKS, "Tasks", "Save", blocks, metadata=metadata)
+
+
+@dataclass(frozen=True)
+class TaskForm:
+    incident_id: int
+    shown: frozenset
+    done: frozenset
+    title: str
+    assignee: str | None
+    due: str | None  # YYYY-MM-DD
+
+
+def parse_tasks(values: dict, metadata: str) -> TaskForm:
+    import json
+
+    meta = json.loads(metadata or "{}")
+    done = set()
+    for block_id, block in (values or {}).items():
+        if block_id.startswith(TASK_LIST_PREFIX):
+            for option in (block.get(ACTION) or {}).get("selected_options") or []:
+                done.add(int(option["value"]))
+    v = _Values(values)
+    return TaskForm(
+        incident_id=int(meta.get("incident", 0)), shown=frozenset(int(i) for i in meta.get("shown", [])),
+        done=frozenset(done), title=v.text(B_TASK_TITLE),
+        assignee=v._get(B_TASK_ASSIGNEE).get("selected_user"), due=v._get(B_TASK_DUE).get("selected_date"),
+    )
 
 
 def parse_note(values: dict) -> tuple[str | None, dict]:

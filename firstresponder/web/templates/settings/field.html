@@ -1,0 +1,67 @@
+{% extends "settings/_layout.html" %}
+{% from "macros.html" import csrf_field with context %}
+{% block settings %}
+<form class="card" method="post" action="/settings/fields/{{ f.slug if f else 'new' }}">
+  {{ csrf_field() }}
+  <h2>{{ 'Edit ' ~ f.name if f else 'New custom field' }}</h2>
+  <div class="row">
+    <div class="grow field"><label for="n">Name</label><input id="n" type="text" name="name" value="{{ f.name if f }}" maxlength="60" required placeholder="Affected systems"></div>
+    <div class="grow field"><label for="s">Slug</label>
+      {% if f %}<input id="s" type="text" value="{{ f.slug }}" disabled>{% else %}<input id="s" type="text" name="slug" required placeholder="affected_systems" pattern="[a-z][a-z0-9_]{0,39}">{% endif %}
+      <div class="help">Used in workflows and the API. Lowercase letters, numbers and _.</div></div>
+    <div class="grow field"><label for="field-type">Type</label>
+      <select id="field-type" name="type" data-choice="{{ choice_types | join(',') }}">
+        {% for t in field_types %}<option value="{{ t }}" {{ 'selected' if f and f.type == t }}>{{ t | replace('_', ' ') }}</option>{% endfor %}
+      </select></div>
+  </div>
+  <div class="field"><label for="d">Help text</label><input id="d" type="text" name="description" value="{{ f.description if f }}" placeholder="Shown under the field in Slack"></div>
+  <div class="field" id="field-options"><label for="o">Options</label>
+    <textarea id="o" name="options" placeholder="One per line">{{ f.options | join('\n') if f }}</textarea></div>
+
+  <fieldset><legend>Forms</legend>
+    <table>
+      <thead><tr><th>Form</th><th>Show the field</th><th>Required</th></tr></thead>
+      <tbody>
+      {% for form in forms %}
+      <tr><td>{{ form }}</td>
+        <td><input type="checkbox" name="form_{{ form }}" {{ 'checked' if (f and form in f.forms) or (not f and form in ('declare', 'update')) }}></td>
+        <td><input type="checkbox" name="required_{{ form }}" {{ 'checked' if f and form in f.required_on }}></td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    <label class="check"><input type="checkbox" name="show_on_pinned_message" {{ 'checked' if not f or f.show_on_pinned_message }}> Show the value on the pinned incident card</label>
+  </fieldset>
+
+  <fieldset><legend>Only show this field when…</legend>
+    <p class="muted small">Leave everything empty to always show it.</p>
+    <div class="field"><label>Incident type is one of</label><div class="checks">
+      {% for t in config.incident_types %}<label class="check"><input type="checkbox" name="when_types" value="{{ t.slug }}" {{ 'checked' if f and t.slug in f.incident_types }}> {{ t.name }}</label>{% endfor %}
+    </div></div>
+    <div class="field"><label>Severity is one of</label><div class="checks">
+      {% for s in config.severities %}<label class="check"><input type="checkbox" name="when_severities" value="{{ s.slug }}" {{ 'checked' if f and s.slug in f.severities }}> {{ s.name }}</label>{% endfor %}
+    </div></div>
+    <label>Another field has the answer</label>
+    {% if controllers %}
+    <table class="rows" id="conds">
+      <thead><tr><th>Field above this one</th><th>Answer(s), comma separated (true/false for a checkbox)</th><th></th></tr></thead>
+      <tbody>
+      {% for slug, values in (f.when_fields if f else []) %}
+      <tr><td><select name="when_field">{% for c in controllers %}<option value="{{ c.slug }}" {{ 'selected' if c.slug == slug }}>{{ c.name }}</option>{% endfor %}</select></td>
+          <td><input type="text" name="when_values" value="{{ values | map('string') | map('lower') | join(', ') if values[0] is sameas true or values[0] is sameas false else values | join(', ') }}"></td>
+          <td class="right"><button class="btn small danger" data-del-row>Remove</button></td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    <template id="conds-tpl">
+      <tr><td><select name="when_field">{% for c in controllers %}<option value="{{ c.slug }}">{{ c.name }}</option>{% endfor %}</select></td>
+          <td><input type="text" name="when_values" placeholder="Phishing"></td>
+          <td class="right"><button class="btn small danger" data-del-row>Remove</button></td></tr>
+    </template>
+    <div class="actions"><button class="btn small" data-add-row="conds">+ Add condition</button></div>
+    {% else %}
+    <p class="muted small">Add a select, multi-select or checkbox field above this one to make this field depend on its answer.</p>
+    {% endif %}
+  </fieldset>
+  <div class="actions"><button class="btn primary">Save field</button><a class="btn" href="/settings/fields">Cancel</a></div>
+</form>
+{% endblock %}

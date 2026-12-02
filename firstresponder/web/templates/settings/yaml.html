@@ -1,0 +1,12 @@
+{% extends "settings/_layout.html" %}
+{% from "macros.html" import csrf_field with context %}
+{% block settings %}
+<form class="card" method="post" action="/settings/yaml">
+  {{ csrf_field() }}
+  <h2>Edit as YAML</h2>
+  <p class="muted">The whole of <code>{{ config_file }}</code>. It is checked in full before it is saved; secrets belong in .env, not here.</p>
+  {% if error %}<div class="flash error">{{ error }}</div>{% endif %}
+  <div class="field"><textarea class="code" name="text" spellcheck="false">{{ text }}</textarea></div>
+  <button class="btn primary">Check, save and apply</button>
+</form>
+{% endblock %}

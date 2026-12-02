@@ -1,0 +1,1037 @@
+"""Web UI routes. Server-rendered pages, no external scripts or fonts (it
+works offline and behind a strict Content-Security-Policy). Every page
+needs a signed-in user; every form carries the session's CSRF token.
+
+Roles: viewer (read), responder (+ notes and tasks), admin (+ settings)."""
+
+from __future__ import annotations
+
+import hmac
+import json
+import re
+import secrets
+import threading
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Callable
+from urllib.parse import quote, urlsplit
+from zoneinfo import available_timezones
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
+from jinja2 import Environment, FileSystemLoader, select_autoescape
+from starlette.concurrency import run_in_threadpool
+
+from .. import __version__, retro
+from ..apikeys import ApiKeyError, create_key
+from ..config import RESOLVED, ConfigError
+from ..events import EVENT_TYPES, incident_dict
+from ..fields import CHOICE_TYPES, CONTROLLER_TYPES, FIELD_TYPES, FORMS
+from ..service import IncidentError
+from ..settings_store import flow, flow_list
+from ..workflows import ACTIONS, TRIGGERS, WorkflowEngine, WorkflowError, parse_workflow
+from . import auth
+
+HERE = Path(__file__).resolve().parent
+COOKIE = "fr_session"
+_SLACK_USER = re.compile(r"^[UW][A-Z0-9]{2,}$")
+
+NEW_WORKFLOW = """\
+id: my-workflow
+name: Describe what this workflow does
+description: Optional longer explanation.
+enabled: true
+triggers: [incident.declared]
+when:
+  match: all
+  rules:
+    - {field: incident.severity, is: sev1}
+steps:
+  - action: slack.post_message
+    text: "{{ incident.identifier }} is a SEV1. Lead: {{ incident.lead | mention }}"
+"""
+
+
+class _Redirect(Exception):
+    def __init__(self, url: str):
+        self.url = url
+
+
+@dataclass
+class View:
+    user: object
+    session: object
+
+    @property
+    def actor(self) -> str:
+        return f"web:{self.user.username}"
+
+    def can(self, role: str) -> bool:
+        return auth.role_at_least(self.user.role, role)
+
+
+class People:
+    """Slack user ID -> display name, cached for an hour."""
+
+    def __init__(self, service, ttl: float = 3600.0):
+        self.service, self.ttl = service, ttl
+        self._cache: dict[str, tuple[float, str]] = {}
+        self._lock = threading.Lock()
+
+    def name(self, user_id: str | None) -> str:
+        if not user_id:
+            return ""
+        if not _SLACK_USER.match(user_id):
+            return user_id
+        with self._lock:
+            hit = self._cache.get(user_id)
+        if hit and hit[0] > time.monotonic():
+            return hit[1]
+        name = user_id
+        try:
+            profile = self.service.slack.users_info(user=user_id)["user"]
+            name = (profile.get("profile", {}).get("display_name") or profile.get("real_name")
+                    or profile.get("name") or user_id)
+        except Exception:
+            pass
+        with self._lock:
+            self._cache[user_id] = (time.monotonic() + self.ttl, name)
+        return name
+
+
+def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | None = None,
+              throttle: auth.LoginThrottle | None = None) -> None:
+    service = runtime.service
+    repo = service.repo
+    clock = clock or (lambda: datetime.now(timezone.utc))
+    throttle = throttle or auth.LoginThrottle()
+    people = People(service)
+    flashes: dict[int, list[tuple[str, str]]] = {}
+    shown_secrets: dict[int, tuple[str, str]] = {}  # session id -> (label, secret) shown once
+
+    @app.middleware("http")
+    async def security_headers(request: Request, call_next):
+        response = await call_next(request)
+        if not request.url.path.startswith(("/api/", "/docs", "/openapi.json", "/redoc")):
+            response.headers.setdefault(
+                "Content-Security-Policy",
+                "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "
+                "frame-ancestors 'none'; form-action 'self'; base-uri 'none'")
+            response.headers.setdefault("Cache-Control", "no-store")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        return response
+
+    env = Environment(loader=FileSystemLoader(HERE / "templates"), autoescape=select_autoescape(["html"]),
+                      trim_blocks=True, lstrip_blocks=True)
+    app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
+
+    # ---- formatting helpers for templates --------------------------------------------
+
+    def cfg():
+        return service.config
+
+    def local(dt: datetime | None, fmt: str = "%b %d, %H:%M") -> str:
+        if dt is None:
+            return "–"
+        return dt.astimezone(cfg().tz).strftime(fmt)
+
+    def ago(dt: datetime | None) -> str:
+        if dt is None:
+            return ""
+        delta = clock() - dt
+        future = delta.total_seconds() < 0
+        secs = abs(int(delta.total_seconds()))
+        if secs < 60:
+            text = "just now" if not future else "in under a minute"
+            return text
+        for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+            if secs >= size:
+                value = f"{secs // size}{unit}"
+                return f"in {value}" if future else f"{value} ago"
+        return ""
+
+    def dur(a: datetime | None, b: datetime | None) -> str:
+        from ..messages import duration
+
+        return duration((b or clock()) - a) if a else ""
+
+    def sev_rank(slug: str | None) -> int:
+        for i, s in enumerate(cfg().severities):
+            if s.slug == slug:
+                return min(i + 1, 5)
+        return 5
+
+    def name_of(lookup, slug):
+        found = lookup(slug)
+        return found.name if found else (slug or "")
+
+    env.filters.update(local=local, ago=ago, person=people.name)
+    env.globals.update(
+        version=__version__, sev_rank=sev_rank, dur=dur,
+        sev_name=lambda s: name_of(cfg().severity, s), status_name=lambda s: name_of(cfg().status, s),
+        type_name=lambda s: name_of(cfg().incident_type, s), ident=lambda inc: f"{cfg().identifier_prefix}-{inc.id}",
+    )
+
+    def render(request: Request, view: View | None, template: str, status: int = 200, **ctx) -> HTMLResponse:
+        messages = flashes.pop(view.session.id, []) if view else []
+        secret = shown_secrets.pop(view.session.id, None) if view else None
+        html = env.get_template(template).render(
+            request=request, view=view, user=view.user if view else None, csrf=view.session.csrf if view else "",
+            config=cfg(), path=request.url.path, flashes=messages, secret=secret, now=clock(), **ctx)
+        return HTMLResponse(html, status_code=status)
+
+    def flash(view: View, text: str, kind: str = "ok") -> None:
+        flashes.setdefault(view.session.id, []).append((kind, text))
+
+    def back(url: str) -> RedirectResponse:
+        return RedirectResponse(url, status_code=303)
+
+    # ---- auth plumbing ------------------------------------------------------------------
+
+    @app.exception_handler(_Redirect)
+    async def _redirect(request: Request, exc: _Redirect):
+        return RedirectResponse(exc.url, status_code=303)
+
+    def authenticate(request: Request, role: str) -> View:
+        user, session = auth.lookup_session(repo, request.cookies.get(COOKIE), now=clock())
+        if user is None:
+            target = request.url.path + (f"?{request.url.query}" if request.url.query else "")
+            raise _Redirect("/login?next=" + quote(target, safe=""))
+        view = View(user, session)
+        if not view.can(role):
+            raise HTTPException(403, "Your account cannot do that.")
+        return view
+
+    def page(path: str, role: str = "viewer"):
+        def deco(fn):
+            def endpoint(request: Request):
+                return fn(request, authenticate(request, role), **request.path_params)
+            app.add_api_route(path, endpoint, methods=["GET"], include_in_schema=False)
+            return fn
+        return deco
+
+    def same_origin(request: Request) -> bool:
+        origin = request.headers.get("origin") or request.headers.get("referer")
+        if not origin:
+            return True  # not sent by every client; the CSRF token still protects the session
+        return urlsplit(origin).netloc == request.headers.get("host", "")
+
+    def action(path: str, role: str):
+        def deco(fn):
+            async def endpoint(request: Request):
+                form = await request.form()
+                view = await run_in_threadpool(authenticate, request, role)
+                if not (same_origin(request)
+                        and hmac.compare_digest(str(form.get("csrf", "")), view.session.csrf)):
+                    raise HTTPException(403, "The form expired. Go back, reload the page and try again.")
+                return await run_in_threadpool(fn, request, view, form, **request.path_params)
+            app.add_api_route(path, endpoint, methods=["POST"], include_in_schema=False)
+            return fn
+        return deco
+
+    def secure_cookie(request: Request) -> bool:
+        public = cfg().web.public_url or ""
+        return request.url.scheme == "https" or public.startswith("https://")
+
+    def safe_next(target: str | None) -> str:
+        target = target or "/"
+        return target if target.startswith("/") and not target.startswith("//") and "\\" not in target else "/"
+
+    @app.get("/login", include_in_schema=False)
+    def login_page(request: Request, next: str = "/"):
+        html = env.get_template("login.html").render(
+            next=safe_next(next), error=None, no_users=not repo.users(), config=cfg(), version=__version__)
+        return HTMLResponse(html)
+
+    @app.post("/login", include_in_schema=False)
+    async def login(request: Request):
+        form = await request.form()
+        username = str(form.get("username", "")).strip().lower()[:64]
+        password = str(form.get("password", ""))[:1024]
+        target = safe_next(str(form.get("next", "/")))
+        address = request.client.host if request.client else "?"
+
+        def attempt():
+            if not same_origin(request):
+                return None, "Sign-in must come from this site."
+            if throttle.blocked(username, address):
+                return None, "Too many failed attempts. Wait 15 minutes and try again."
+            user = repo.user_by_name(username)
+            if user is None or user.disabled or not auth.check_password(password, user.password_hash):
+                throttle.failed(username, address)
+                return None, "Wrong user name or password."
+            throttle.succeeded(username, address)
+            return auth.start_session(repo, user, now=clock(), hours=cfg().web.session_hours), None
+
+        token, error = await run_in_threadpool(attempt)
+        if error:
+            html = env.get_template("login.html").render(next=target, error=error, no_users=False, config=cfg(),
+                                                          version=__version__)
+            return HTMLResponse(html, status_code=401)
+        resp = back(target)
+        resp.set_cookie(COOKIE, token, httponly=True, samesite="lax", secure=secure_cookie(request),
+                        max_age=cfg().web.session_hours * 3600, path="/")
+        return resp
+
+    @action("/logout", "viewer")
+    def logout(request, view, form):
+        auth.end_session(repo, request.cookies.get(COOKIE))
+        resp = back("/login")
+        resp.delete_cookie(COOKIE, path="/")
+        return resp
+
+    # ---- incidents ------------------------------------------------------------------------
+
+    def all_incidents():
+        return repo.list_incidents(limit=5000)
+
+    @page("/")
+    def dashboard(request, view):
+        now = clock()
+        incidents = all_incidents()
+        open_ = sorted([i for i in incidents if i.is_open], key=lambda i: (sev_rank(i.severity_slug), -i.id))
+        month = [i for i in incidents if i.created_at >= now - timedelta(days=30)]
+        resolved = [i for i in month if i.resolved_at]
+        mttr = None
+        if resolved:
+            mttr = sum(((i.resolved_at - i.created_at) for i in resolved), timedelta()) / len(resolved)
+        open_tasks = repo.tasks(state="open")
+        overdue_tasks = [t for t in open_tasks if t.due_at and t.due_at < now]
+        stats = {
+            "open": len(open_), "month": len(month), "mttr": dur(now - mttr, now) if mttr else "–",
+            "open_tasks": len(open_tasks), "overdue_tasks": len(overdue_tasks),
+            "late_updates": sum(1 for i in open_ if i.next_update_at and i.next_update_at < now),
+        }
+        by_sev = [(s, sum(1 for i in month if i.severity_slug == s.slug)) for s in cfg().severities]
+        recent = [i for i in incidents if not i.is_open][:8]
+        return render(request, view, "dashboard.html", open_incidents=open_, stats=stats, by_sev=by_sev,
+                      recent=recent, my_tasks=open_tasks[:10],
+                      task_incidents={i.id: i for i in incidents})
+
+    @page("/incidents")
+    def incidents(request, view):
+        q = request.query_params
+        state, type_, sev, text = q.get("state", "all"), q.get("type", ""), q.get("severity", ""), q.get("q", "")
+        rows = all_incidents()
+        if state == "open":
+            rows = [i for i in rows if i.is_open]
+        elif state == "resolved":
+            rows = [i for i in rows if not i.is_open]
+        if type_:
+            rows = [i for i in rows if i.type_slug == type_]
+        if sev:
+            rows = [i for i in rows if i.severity_slug == sev]
+        if text:
+            needle = text.lower()
+            rows = [i for i in rows if needle in i.name.lower() or needle in (i.summary or "").lower()
+                    or needle == f"{cfg().identifier_prefix}-{i.id}".lower()]
+        return render(request, view, "incidents.html", rows=rows[:500], total=len(rows),
+                      filters={"state": state, "type": type_, "severity": sev, "q": text})
+
+    def load(incident_id: int):
+        inc = repo.get(incident_id)
+        if inc is None:
+            raise HTTPException(404, "No such incident")
+        return inc
+
+    def field_rows(inc):
+        from ..fields import active_fields, plain
+
+        values = inc.custom_fields or {}
+        out = []
+        for f in active_fields(cfg().custom_fields, inc.type_slug, inc.severity_slug, values):
+            value = values.get(f.slug)
+            if value in (None, "", []):
+                continue
+            if f.type == "user":
+                value = people.name(value)
+            elif f.type == "multi_user":
+                value = ", ".join(people.name(u) for u in value)
+            elif f.type == "datetime":
+                value = local(datetime.fromisoformat(value.replace("Z", "+00:00")), "%Y-%m-%d %H:%M %Z")
+            else:
+                value = plain(value)
+            out.append((f.name, value))
+        return out
+
+    @page("/incidents/{incident_id:int}")
+    def incident(request, view, incident_id: int):
+        inc = load(incident_id)
+        roles = repo.roles(inc.id)
+        tab = request.query_params.get("tab", "overview")
+        ctx = dict(inc=inc, tab=tab, roles=[(r.name, roles.get(r.slug)) for r in cfg().roles],
+                   fields=field_rows(inc), tasks=repo.tasks(inc.id), timeline=repo.events(inc.id),
+                   runs=repo.runs(incident_id=inc.id, limit=50))
+        if tab == "retro":
+            ctx["retro"] = build_retro(inc)
+        return render(request, view, "incident.html", **ctx)
+
+    def build_retro(inc) -> str:
+        return retro.build(inc, config=cfg(), roles=repo.roles(inc.id), events=repo.events(inc.id),
+                           tasks=repo.tasks(inc.id), person=lambda u: people.name(u) or "unassigned", now=clock())
+
+    @page("/incidents/{incident_id:int}/retro.md")
+    def retro_download(request, view, incident_id: int):
+        inc = load(incident_id)
+        name = f"{cfg().identifier_prefix}-{inc.id}-retrospective.md"
+        return PlainTextResponse(build_retro(inc), media_type="text/markdown; charset=utf-8",
+                                 headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+    @action("/incidents/{incident_id:int}/notes", "responder")
+    def add_note(request, view, form, incident_id: int):
+        text = str(form.get("text", "")).strip()[:4000]
+        if text:
+            service.add_note(load(incident_id).id, text, view.actor)
+            flash(view, "Note added to the timeline.")
+        return back(f"/incidents/{incident_id}?tab=timeline")
+
+    def parse_due(raw: str):
+        raw = (raw or "").strip()
+        if not raw:
+            return None
+        try:
+            return datetime.fromisoformat(raw).replace(hour=17, minute=0, tzinfo=cfg().tz)
+        except ValueError:
+            return None
+
+    @action("/incidents/{incident_id:int}/tasks", "responder")
+    def add_task(request, view, form, incident_id: int):
+        assignee = str(form.get("assignee", "")).strip() or None
+        if assignee and not _SLACK_USER.match(assignee):
+            flash(view, "The owner must be a Slack user ID such as U0123ABCD.", "error")
+            return back(f"/incidents/{incident_id}?tab=tasks")
+        try:
+            service.add_task(load(incident_id).id, str(form.get("title", "")), view.actor, assignee=assignee,
+                             due_at=parse_due(str(form.get("due", ""))))
+            flash(view, "Task added. It was posted in the incident channel too.")
+        except IncidentError as exc:
+            flash(view, str(exc), "error")
+        return back(f"/incidents/{incident_id}?tab=tasks")
+
+    @action("/tasks/{task_id:int}/done", "responder")
+    def task_done(request, view, form, task_id: int):
+        try:
+            task = service.set_task_done(task_id, form.get("done") == "1", view.actor)
+        except IncidentError as exc:
+            flash(view, str(exc), "error")
+            return back("/tasks")
+        return back(safe_next(str(form.get("next") or f"/incidents/{task.incident_id}?tab=tasks")))
+
+    @page("/tasks")
+    def tasks(request, view):
+        state = request.query_params.get("state", "open")
+        rows = repo.tasks(state=state if state in ("open", "done", "all") else "open", limit=2000)
+        incidents_by_id = {i.id: i for i in all_incidents()}
+        return render(request, view, "tasks.html", rows=rows, state=state, incidents=incidents_by_id)
+
+    @page("/runs")
+    def runs(request, view):
+        return render(request, view, "runs.html", rows=repo.runs(limit=200))
+
+    @page("/account")
+    def account(request, view):
+        return render(request, view, "account.html")
+
+    @action("/account/password", "viewer")
+    def change_password(request, view, form):
+        user = repo.user(view.user.id)
+        if not auth.check_password(str(form.get("current", "")), user.password_hash):
+            flash(view, "Your current password is not right.", "error")
+            return back("/account")
+        try:
+            auth.set_password(repo, user, str(form.get("new", "")))
+        except auth.AuthError as exc:
+            flash(view, str(exc), "error")
+            return back("/account")
+        resp = back("/login")
+        resp.delete_cookie(COOKIE, path="/")
+        return resp
+
+    # ---- settings: helpers -------------------------------------------------------------------
+
+    def save(view: View, change, summary: str, ok: str, url: str) -> Response | None:
+        """Apply change(doc); on success flash and redirect, on failure return None and flash the error."""
+        try:
+            notes = store.edit(change, view.actor, summary)
+        except ConfigError as exc:
+            flash(view, str(exc), "error")
+            return None
+        flash(view, ok)
+        for note in notes:
+            flash(view, note, "warn")
+        return back(url)
+
+    def lines(raw) -> list[str]:
+        return [x.strip() for x in str(raw or "").replace(",", "\n").splitlines() if x.strip()]
+
+    def rows(form, *names) -> list[dict]:
+        cols = {n: form.getlist(n) for n in names}
+        count = max((len(v) for v in cols.values()), default=0)
+        out = []
+        for i in range(count):
+            row = {n: str(cols[n][i]).strip() if i < len(cols[n]) else "" for n in names}
+            if any(row.values()):
+                out.append(row)
+        return out
+
+    def set_path(doc, dotted: str, value) -> None:
+        from ruamel.yaml.comments import CommentedMap
+
+        keys = dotted.split(".")
+        node = doc
+        for key in keys[:-1]:
+            if not isinstance(node.get(key), dict):
+                if value is None:
+                    return
+                node[key] = CommentedMap()
+            node = node[key]
+        if value is None:
+            node.pop(keys[-1], None)
+        else:
+            node[keys[-1]] = value
+
+    def used_slugs(attr: str, only_open: bool = False) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for inc in all_incidents():
+            if only_open and not inc.is_open:
+                continue
+            out.setdefault(getattr(inc, attr), f"{cfg().identifier_prefix}-{inc.id}")
+        return out
+
+    def settings_page(request, view, template, **ctx):
+        name = template.split("/")[-1].split(".")[0]
+        return render(request, view, template, section={"type": "types", "field": "fields"}.get(name, name), **ctx)
+
+    # ---- settings: general -------------------------------------------------------------------
+
+    GENERAL = [
+        ("Incidents", [
+            ("identifier_prefix", "text", "Incident ID prefix", "Incidents are numbered PREFIX-1, PREFIX-2 …"),
+            ("default_incident_type", "type", "Default incident type", "Preselected on the declare form."),
+            ("default_next_update_minutes", "int", "Next update due after (minutes)",
+             "The default for the next update time on the declare and update forms."),
+            ("reminder_minutes_before", "int0", "Reminder (minutes before the update is due)",
+             "0 posts the reminder when the update is due."),
+        ]),
+        ("Slack channel", [
+            ("channel.prefix", "text", "Channel name prefix", "Channels are named prefix-date-type-name."),
+            ("channel.date_format", "text", "Date format in the channel name", "strftime format, e.g. %Y-%m-%d"),
+            ("channel.timezone", "tz", "Time zone", "Used for the date in channel names and in this web UI."),
+            ("channel.private", "bool", "Private channels", "Recommended for security incidents."),
+            ("channel.set_topic", "bool", "Keep the channel topic and description up to date",
+             "Shows severity and status in the channel header."),
+            ("pin_kickoff_message", "bool", "Pin the incident card", "The card is kept up to date either way."),
+            ("announce_channel", "channel", "Announcement channel ID",
+             "Optional, e.g. C0123456789. Gets the ID, type and severity only, never names or summaries."),
+            ("slash_command", "text", "Slash command",
+             "Must match the Slack app; changing it needs a restart and a Slack app change."),
+        ]),
+        ("Zoom", [
+            ("zoom.enabled", "bool", "Create a Zoom bridge for each incident",
+             "Needs ZOOM_ACCOUNT_ID, ZOOM_CLIENT_ID and ZOOM_CLIENT_SECRET in .env."),
+            ("zoom.topic", "text", "Meeting topic", "{identifier}, {name} and {type} are filled in."),
+        ]),
+        ("Web UI", [
+            ("web.public_url", "text", "Public URL",
+             "Where people reach this web UI, e.g. https://firstresponder.example.com. Enables links from Slack."),
+            ("web.session_hours", "int", "Sign-in lasts (hours)", ""),
+        ]),
+    ]
+
+    def general_values() -> dict:
+        c = cfg()
+        return {
+            "identifier_prefix": c.identifier_prefix, "default_incident_type": c.default_incident_type or "",
+            "default_next_update_minutes": c.default_next_update_minutes,
+            "reminder_minutes_before": c.reminder_minutes_before, "channel.prefix": c.channel_prefix,
+            "channel.date_format": c.channel_date_format, "channel.timezone": c.timezone,
+            "channel.private": c.private_channels, "channel.set_topic": c.set_channel_topic,
+            "pin_kickoff_message": c.pin_kickoff_message, "announce_channel": c.announce_channel or "",
+            "slash_command": c.slash_command, "zoom.enabled": c.zoom.enabled, "zoom.topic": c.zoom.topic,
+            "web.public_url": c.web.public_url or "", "web.session_hours": c.web.session_hours,
+        }
+
+    @page("/settings", "admin")
+    def settings_root(request, view):
+        return back("/settings/general")
+
+    @page("/settings/general", "admin")
+    def general(request, view):
+        return settings_page(request, view, "settings/general.html", groups=GENERAL, values=general_values(),
+                             bookmarks=cfg().default_bookmarks, timezones=sorted(available_timezones()))
+
+    @action("/settings/general", "admin")
+    def save_general(request, view, form):
+        def change(doc):
+            for _, items in GENERAL:
+                for key, kind, *_ in items:
+                    raw = str(form.get(key, "")).strip()
+                    if kind == "bool":
+                        value = form.get(key) == "on"
+                    elif kind in ("int", "int0"):
+                        try:
+                            value = int(raw) if raw else None
+                        except ValueError:
+                            raise ConfigError(f"{key} must be a whole number") from None
+                    else:
+                        value = raw or None
+                    set_path(doc, key, value)
+            links = [flow({"title": r["title"], "url": r["url"]}) for r in rows(form, "title", "url")]
+            set_path(doc, "default_bookmarks", links or None)
+        return save(view, change, "General settings", "Settings saved and applied.", "/settings/general") \
+            or general(request, view)
+
+    # ---- settings: severities, statuses, roles --------------------------------------------------
+
+    @page("/settings/catalog", "admin")
+    def catalog(request, view):
+        c = cfg()
+        return settings_page(request, view, "settings/catalog.html", lists=[
+            ("severities", "Severities", "Most severe first. The emoji shows in Slack.", c.severities, True),
+            ("statuses", "Statuses", "In the order an incident usually moves through them. "
+             "Resolved is built in.", c.statuses, True),
+            ("roles", "Roles", "Besides the built-in Incident Lead. At most 6.", c.roles, False),
+        ])
+
+    @action("/settings/catalog/{kind}", "admin")
+    def save_catalog(request, view, form, kind: str):
+        if kind not in ("severities", "statuses", "roles"):
+            raise HTTPException(404)
+        items = rows(form, "slug", "name", "emoji")
+        new_slugs = {r["slug"] for r in items if r["slug"]}
+        if kind == "severities":
+            missing = {s: i for s, i in used_slugs("severity_slug").items() if s not in new_slugs}
+        elif kind == "statuses":
+            missing = {s: i for s, i in used_slugs("status_slug", only_open=True).items()
+                       if s not in new_slugs and s != RESOLVED.slug}
+        else:
+            missing = {}
+        if missing:
+            flash(view, "Still in use, so they must stay: " + ", ".join(f"{s} ({i})" for s, i in missing.items())
+                  + ". You can rename them; keep the slug.", "error")
+            return back("/settings/catalog")
+
+        def change(doc):
+            out = []
+            for r in items:
+                entry = {"slug": r["slug"]} if r["slug"] else {}
+                entry["name"] = r["name"]
+                if kind != "roles" and r["emoji"]:
+                    entry["emoji"] = r["emoji"] if r["emoji"].startswith(":") else f":{r['emoji'].strip(':')}:"
+                out.append(flow(entry))
+            doc[kind] = out
+        return save(view, change, f"Edited {kind}", f"{kind.capitalize()} saved.", "/settings/catalog") \
+            or back("/settings/catalog")
+
+    # ---- settings: incident types ----------------------------------------------------------------
+
+    @page("/settings/types", "admin")
+    def types(request, view):
+        counts = {}
+        for inc in all_incidents():
+            counts[inc.type_slug] = counts.get(inc.type_slug, 0) + 1
+        return settings_page(request, view, "settings/types.html", types=cfg().incident_types, counts=counts)
+
+    @page("/settings/types/{slug}", "admin")
+    def type_page(request, view, slug: str):
+        itype = None if slug == "new" else cfg().incident_type(slug)
+        if slug != "new" and itype is None:
+            raise HTTPException(404)
+        return settings_page(request, view, "settings/type.html", t=itype)
+
+    @action("/settings/types/{slug}", "admin")
+    def save_type(request, view, form, slug: str):
+        from ruamel.yaml.comments import CommentedMap
+
+        from ..naming import slugify
+
+        new = slug == "new"
+        key = slugify(str(form.get("slug", ""))) if new else slug
+        if not key:
+            flash(view, "Give the type a slug (letters and numbers).", "error")
+            return back("/settings/types/new")
+
+        def change(doc):
+            types_ = doc.get("incident_types")
+            if not isinstance(types_, dict):
+                types_ = doc["incident_types"] = CommentedMap()
+            if new and key in types_:
+                raise ConfigError(f"There is already a type called {key}")
+            spec = types_.get(key)
+            if not isinstance(spec, dict):
+                spec = types_[key] = CommentedMap()
+            values = {
+                "name": str(form.get("name", "")).strip() or None,
+                "channel_slug": slugify(str(form.get("channel_slug", ""))) or None,
+                "invite_users": lines(form.get("invite_users")) or None,
+                "invite_groups": lines(form.get("invite_groups")) or None,
+                "bookmarks": [flow({"title": r["title"], "url": r["url"]}) for r in rows(form, "title", "url")] or None,
+                "zoom": None if form.get("zoom") == "on" else False,
+            }
+            for k, v in values.items():
+                if v is None:
+                    spec.pop(k, None)
+                else:
+                    spec[k] = v
+        return save(view, change, f"{'Added' if new else 'Edited'} incident type {key}",
+                    f"Incident type {key} saved.", "/settings/types") or back(f"/settings/types/{slug}")
+
+    @action("/settings/types/{slug}/delete", "admin")
+    def delete_type(request, view, form, slug: str):
+        users = used_slugs("type_slug")
+        if slug in users:
+            flash(view, f"{slug} is used by {users[slug]} and other incidents, so it cannot be deleted.", "error")
+            return back("/settings/types")
+
+        def change(doc):
+            (doc.get("incident_types") or {}).pop(slug, None)
+        return save(view, change, f"Deleted incident type {slug}", f"Deleted {slug}.", "/settings/types") \
+            or back("/settings/types")
+
+    # ---- settings: custom fields ----------------------------------------------------------------------
+
+    @page("/settings/fields", "admin")
+    def fields_page(request, view):
+        return settings_page(request, view, "settings/fields.html", fields=cfg().custom_fields)
+
+    @page("/settings/fields/{slug}", "admin")
+    def field_page(request, view, slug: str):
+        defs = cfg().custom_fields
+        f = None if slug == "new" else cfg().custom_field(slug)
+        if slug != "new" and f is None:
+            raise HTTPException(404)
+        earlier = [d for d in defs if d.type in CONTROLLER_TYPES and (f is None or defs.index(d) < defs.index(f))]
+        return settings_page(request, view, "settings/field.html", f=f, field_types=FIELD_TYPES, forms=FORMS,
+                             choice_types=CHOICE_TYPES, controllers=earlier)
+
+    def field_from_form(form, slug: str) -> dict:
+        ftype = str(form.get("type", ""))
+        forms = [x for x in FORMS if form.get(f"form_{x}") == "on"]
+        required = [x for x in forms if form.get(f"required_{x}") == "on"]
+        raw: dict = {"slug": slug, "name": str(form.get("name", "")).strip(), "type": ftype}
+        if form.get("description"):
+            raw["description"] = str(form.get("description")).strip()
+        if forms != ["declare", "update"]:
+            raw["forms"] = flow_list(forms)
+        if required:
+            raw["required"] = True if required == forms else flow_list(required)
+        if ftype in CHOICE_TYPES:
+            raw["options"] = flow_list([x.strip() for x in str(form.get("options", "")).splitlines() if x.strip()])
+        show = {}
+        if form.getlist("when_types"):
+            show["incident_types"] = flow_list([str(x) for x in form.getlist("when_types")])
+        if form.getlist("when_severities"):
+            show["severities"] = flow_list([str(x) for x in form.getlist("when_severities")])
+        conditions = {}
+        for r in rows(form, "when_field", "when_values"):
+            ctrl = cfg().custom_field(r["when_field"])
+            if not ctrl or not r["when_values"]:
+                continue
+            if ctrl.type == "checkbox":
+                conditions[ctrl.slug] = r["when_values"].lower() in ("true", "yes", "on", "1", "ticked")
+            else:
+                values = [v.strip() for v in r["when_values"].split(",") if v.strip()]
+                conditions[ctrl.slug] = values[0] if len(values) == 1 else flow_list(values)
+        if conditions:
+            show["fields"] = flow(conditions)
+        if show:
+            raw["show_when"] = show
+        if form.get("show_on_pinned_message") != "on":
+            raw["show_on_pinned_message"] = False
+        return raw
+
+    @action("/settings/fields/{slug}", "admin")
+    def save_field(request, view, form, slug: str):
+        from ruamel.yaml.comments import CommentedMap
+
+        new = slug == "new"
+        key = str(form.get("slug", "")).strip() if new else slug
+
+        def change(doc):
+            items = doc.get("custom_fields")
+            if not isinstance(items, list):
+                items = doc["custom_fields"] = []
+            entry = CommentedMap(field_from_form(form, key))
+            index = next((i for i, item in enumerate(items) if isinstance(item, dict) and item.get("slug") == key), None)
+            if new:
+                if index is not None:
+                    raise ConfigError(f"There is already a field called {key}")
+                items.append(entry)
+            else:
+                items[index] = entry
+        return save(view, change, f"{'Added' if new else 'Edited'} custom field {key}", f"Field {key} saved.",
+                    "/settings/fields") or field_page(request, view, slug)
+
+    @action("/settings/fields/{slug}/move", "admin")
+    def move_field(request, view, form, slug: str):
+        step = -1 if form.get("direction") == "up" else 1
+
+        def change(doc):
+            items = doc.get("custom_fields") or []
+            i = next(i for i, item in enumerate(items) if item.get("slug") == slug)
+            j = i + step
+            if 0 <= j < len(items):
+                items[i], items[j] = items[j], items[i]
+        return save(view, change, f"Moved custom field {slug}", "Order saved.", "/settings/fields") \
+            or back("/settings/fields")
+
+    @action("/settings/fields/{slug}/delete", "admin")
+    def delete_field(request, view, form, slug: str):
+        def change(doc):
+            items = doc.get("custom_fields") or []
+            doc["custom_fields"] = [item for item in items if item.get("slug") != slug]
+        return save(view, change, f"Deleted custom field {slug}",
+                    f"Deleted {slug}. Values already stored on incidents are kept.", "/settings/fields") \
+            or back("/settings/fields")
+
+    # ---- settings: workflows ------------------------------------------------------------------------
+
+    def engine():
+        return runtime.engine or WorkflowEngine(workflows=(), service=service, session=object(),
+                                                submit=lambda *a, **k: None)
+
+    @page("/settings/workflows", "admin")
+    def workflows_page(request, view):
+        loaded = list(runtime.engine.workflows) if runtime.engine else []
+        last_runs = {}
+        for run in repo.runs(limit=500):
+            last_runs.setdefault(run.workflow_id, run)
+        return settings_page(request, view, "settings/workflows.html", files=store.workflow_files(),
+                             workflows=loaded, last_runs=last_runs, directory=store.workflows_dir())
+
+    def parse_text(text: str):
+        import yaml
+
+        try:
+            docs = [d for d in yaml.safe_load_all(text) if d is not None]
+        except yaml.YAMLError as exc:
+            raise WorkflowError(f"Not valid YAML: {exc}") from None
+        out = []
+        for doc in docs:
+            for item in (doc if isinstance(doc, list) else [doc]):
+                out.append(parse_workflow(item, cfg()))
+        return out
+
+    @page("/settings/workflows/{name}", "admin")
+    def workflow_page(request, view, name: str, text: str | None = None, result=None, status: int = 200):
+        new = name == "new"
+        if text is None:
+            try:
+                text = NEW_WORKFLOW if new else store.workflow_text(name)
+            except (FileNotFoundError, ConfigError):
+                raise HTTPException(404) from None
+        return render(request, view, "settings/workflow.html", status=status, section="workflows", name=name,
+                      new=new, text=text, result=result, incidents=repo.list_incidents(limit=30),
+                      actions=sorted(ACTIONS), triggers=list(TRIGGERS))
+
+    @action("/settings/workflows/{name}", "admin")
+    def save_workflow(request, view, form, name: str):
+        text = str(form.get("text", "")).replace("\r\n", "\n")
+        what = str(form.get("do", "save"))
+        filename = str(form.get("filename", "")).strip().lower() if name == "new" else name
+        if name == "new" and filename and not filename.endswith((".yaml", ".yml")):
+            filename += ".yaml"
+        if what == "check" or what == "test":
+            try:
+                parsed = parse_text(text)
+            except WorkflowError as exc:
+                return workflow_page(request, view, name, text, {"error": str(exc)}, 400)
+            result = {"ok": f"Valid: {', '.join(w.id for w in parsed)}"}
+            if what == "test":
+                try:
+                    inc = load(int(form.get("incident", 0)))
+                except (ValueError, HTTPException):
+                    return workflow_page(request, view, name, text, {"error": "Pick an incident to test with."}, 400)
+                result["tests"] = [
+                    {"id": w.id, "result": json.dumps(engine().dry_run(
+                        w, incident_dict(inc, cfg(), repo.roles(inc.id)), w.triggers[0]), indent=2, default=str)}
+                    for w in parsed]
+            return workflow_page(request, view, name, text, result)
+        if name == "new" and filename in store.workflow_files():
+            return workflow_page(request, view, name, text, {"error": f"{filename} already exists."}, 400)
+        try:
+            count = store.save_workflow(filename, text, view.actor)
+        except (ConfigError, WorkflowError) as exc:
+            return workflow_page(request, view, name, text, {"error": str(exc)}, 400)
+        flash(view, f"Saved {filename}. {count} workflow(s) are loaded and live.")
+        return back(f"/settings/workflows/{filename}")
+
+    @action("/settings/workflows/{name}/delete", "admin")
+    def delete_workflow(request, view, form, name: str):
+        try:
+            store.delete_workflow(name, view.actor)
+            flash(view, f"Deleted {name}. It can be restored from History.")
+        except (ConfigError, FileNotFoundError) as exc:
+            flash(view, str(exc) or "No such file.", "error")
+        return back("/settings/workflows")
+
+    @action("/settings/workflows/{name}/toggle", "admin")
+    def toggle_workflow(request, view, form, name: str):
+        wid, enable = str(form.get("id", "")), form.get("enabled") == "1"
+        try:
+            store.set_workflow_enabled(name, wid, enable, view.actor)
+            flash(view, f"{wid} {'enabled' if enable else 'disabled'}.")
+        except (ConfigError, WorkflowError, FileNotFoundError) as exc:
+            flash(view, str(exc), "error")
+        return back("/settings/workflows")
+
+    # ---- settings: webhooks ---------------------------------------------------------------------------
+
+    @page("/settings/webhooks", "admin")
+    def webhooks(request, view):
+        edit = request.query_params.get("edit")
+        current = next((w for w in cfg().webhooks if w.name == edit), None)
+        recent = list(reversed(repo.deliveries()[-50:]))
+        return settings_page(request, view, "settings/webhooks.html", hooks=cfg().webhooks, edit=current,
+                             event_types=EVENT_TYPES, deliveries=recent)
+
+    @action("/settings/webhooks", "admin")
+    def save_webhook(request, view, form):
+        from ..naming import slugify
+
+        original = str(form.get("original", ""))
+        name = slugify(str(form.get("name", "")))
+        events = [e for e in EVENT_TYPES if form.get(f"event_{e}") == "on"]
+        entry = {"name": name, "url": str(form.get("url", "")).strip(),
+                 "secret_env": str(form.get("secret_env", "")).strip()}
+        if events and len(events) < len(EVENT_TYPES):
+            entry["events"] = events
+
+        def change(doc):
+            hooks = doc.get("webhooks")
+            if not isinstance(hooks, list):
+                hooks = doc["webhooks"] = []
+            index = next((i for i, h in enumerate(hooks) if isinstance(h, dict) and h.get("name") == original), None)
+            if index is None:
+                hooks.append(entry)
+            else:
+                hooks[index] = entry
+        return save(view, change, f"Saved webhook {name}", f"Webhook {name} saved.", "/settings/webhooks") \
+            or back("/settings/webhooks" + (f"?edit={quote(original)}" if original else ""))
+
+    @action("/settings/webhooks/{name}/delete", "admin")
+    def delete_webhook(request, view, form, name: str):
+        def change(doc):
+            doc["webhooks"] = [h for h in (doc.get("webhooks") or []) if h.get("name") != name]
+        return save(view, change, f"Deleted webhook {name}", f"Deleted {name}.", "/settings/webhooks") \
+            or back("/settings/webhooks")
+
+    # ---- settings: API keys and users --------------------------------------------------------------------
+
+    @page("/settings/apikeys", "admin")
+    def apikeys(request, view):
+        return settings_page(request, view, "settings/apikeys.html", keys=repo.api_keys(),
+                             api_enabled=cfg().api.enabled)
+
+    @action("/settings/apikeys", "admin")
+    def create_apikey(request, view, form):
+        name = str(form.get("name", "")).strip()
+        try:
+            token = create_key(repo, name, can_write=form.get("write") == "on", now=clock())
+        except ApiKeyError as exc:
+            flash(view, str(exc), "error")
+            return back("/settings/apikeys")
+        shown_secrets[view.session.id] = (f"API key {name}", token)
+        return back("/settings/apikeys")
+
+    @action("/settings/apikeys/{name}/revoke", "admin")
+    def revoke_apikey(request, view, form, name: str):
+        if repo.revoke_api_key(name, clock()):
+            flash(view, f"Revoked {name}.")
+        return back("/settings/apikeys")
+
+    @page("/settings/users", "admin")
+    def users(request, view):
+        return settings_page(request, view, "settings/users.html", users=repo.users(), roles=auth.ROLES,
+                             role_help=auth.ROLE_HELP)
+
+    @action("/settings/users", "admin")
+    def create_user(request, view, form):
+        password = str(form.get("password", "")) or secrets.token_urlsafe(15)
+        try:
+            user = auth.create_user(repo, str(form.get("username", "")), password, str(form.get("role", "")),
+                                    now=clock())
+        except auth.AuthError as exc:
+            flash(view, str(exc), "error")
+            return back("/settings/users")
+        if not form.get("password"):
+            shown_secrets[view.session.id] = (f"Password for {user.username}", password)
+        else:
+            flash(view, f"Created {user.username}.")
+        return back("/settings/users")
+
+    def admins_left(excluding: int) -> int:
+        return sum(1 for u in repo.users() if u.role == "admin" and not u.disabled and u.id != excluding)
+
+    @action("/settings/users/{user_id:int}", "admin")
+    def update_user(request, view, form, user_id: int):
+        target = repo.user(user_id)
+        if target is None:
+            raise HTTPException(404)
+        what = str(form.get("do", ""))
+        if what in ("disable", "role") and target.role == "admin" and admins_left(target.id) == 0:
+            if what == "disable" or str(form.get("role")) != "admin":
+                flash(view, "There must always be at least one active admin.", "error")
+                return back("/settings/users")
+        if what == "role" and str(form.get("role")) in auth.ROLES:
+            repo.update_user(user_id, role=str(form.get("role")))
+            flash(view, f"{target.username} is now {form.get('role')}.")
+        elif what == "disable":
+            repo.update_user(user_id, disabled=True)
+            repo.delete_sessions(user_id=user_id)
+            flash(view, f"Disabled {target.username} and signed them out.")
+        elif what == "enable":
+            repo.update_user(user_id, disabled=False)
+            flash(view, f"Enabled {target.username}.")
+        elif what == "reset":
+            password = secrets.token_urlsafe(15)
+            auth.set_password(repo, target, password)
+            shown_secrets[view.session.id] = (f"New password for {target.username}", password)
+        return back("/settings/users")
+
+    # ---- settings: raw YAML and history ------------------------------------------------------------------
+
+    @page("/settings/yaml", "admin")
+    def yaml_page(request, view, text: str | None = None, error: str | None = None, status: int = 200):
+        return render(request, view, "settings/yaml.html", status=status, section="yaml",
+                      text=store.text() if text is None else text, error=error, config_file=str(store.path))
+
+    @action("/settings/yaml", "admin")
+    def save_yaml(request, view, form):
+        text = str(form.get("text", "")).replace("\r\n", "\n")
+        try:
+            notes = store.save_text(text, view.actor, "Edited the YAML directly")
+        except ConfigError as exc:
+            return yaml_page(request, view, text, str(exc), 400)
+        flash(view, "Saved and applied.")
+        for note in notes:
+            flash(view, note, "warn")
+        return back("/settings/yaml")
+
+    @page("/settings/history", "admin")
+    def history(request, view):
+        return settings_page(request, view, "settings/history.html", revisions=repo.revisions(limit=200))
+
+    @page("/settings/history/{revision_id:int}", "admin")
+    def revision(request, view, revision_id: int):
+        rev = repo.revision(revision_id)
+        if rev is None:
+            raise HTTPException(404)
+        return render(request, view, "settings/revision.html", section="history", rev=rev)
+
+    @action("/settings/history/{revision_id:int}/restore", "admin")
+    def restore(request, view, form, revision_id: int):
+        try:
+            notes = store.restore(revision_id, view.actor)
+        except (ConfigError, WorkflowError, FileNotFoundError) as exc:
+            flash(view, f"Could not restore: {exc}", "error")
+            return back(f"/settings/history/{revision_id}")
+        flash(view, "Restored and applied.")
+        for note in notes:
+            flash(view, note, "warn")
+        return back("/settings/history")

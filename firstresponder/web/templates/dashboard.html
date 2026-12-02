@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+{% from "macros.html" import sev, status, person with context %}
+{% block title %}Dashboard{% endblock %}
+{% block body %}
+<div class="head">
+  <div><h1>Dashboard</h1><div class="muted">Declare incidents in Slack with <code>{{ config.slash_command }}</code>.</div></div>
+</div>
+
+<div class="stats">
+  <div class="stat {{ 'alert' if stats.open }}"><div class="n">{{ stats.open }}</div><div class="l">Open incidents</div></div>
+  <div class="stat {{ 'alert' if stats.late_updates }}"><div class="n">{{ stats.late_updates }}</div><div class="l">Updates overdue</div></div>
+  <div class="stat"><div class="n">{{ stats.month }}</div><div class="l">Declared in 30 days</div></div>
+  <div class="stat"><div class="n">{{ stats.mttr }}</div><div class="l">Mean time to resolve (30 days)</div></div>
+  <div class="stat {{ 'alert' if stats.overdue_tasks }}"><div class="n">{{ stats.open_tasks }}</div><div class="l">Open tasks{% if stats.overdue_tasks %} · {{ stats.overdue_tasks }} overdue{% endif %}</div></div>
+</div>
+
+<h2>Open incidents</h2>
+{% if open_incidents %}
+<div class="tiles">
+  {% for inc in open_incidents %}
+  <a class="tile s{{ sev_rank(inc.severity_slug) }}" href="/incidents/{{ inc.id }}">
+    <div class="meta"><span class="nowrap"><code>{{ ident(inc) }}</code></span> {{ sev(inc.severity_slug) }} {{ status(inc) }}</div>
+    <div class="t">{{ inc.name }}</div>
+    <div class="meta">
+      <span>{{ type_name(inc.type_slug) }}</span>
+      <span>Lead: {{ inc.lead_id | person }}</span>
+      <span>Open {{ dur(inc.created_at, None) }}</span>
+      {% if inc.next_update_at %}
+        {% if inc.next_update_at < now %}<span class="badge warn">Update overdue</span>
+        {% else %}<span>Next update {{ inc.next_update_at | ago }}</span>{% endif %}
+      {% endif %}
+    </div>
+  </a>
+  {% endfor %}
+</div>
+{% else %}
+<div class="card empty"><div class="big">✓</div>No open incidents.</div>
+{% endif %}
+
+<div class="grid two mt">
+  <div class="card flush">
+    <h2 class="pad">Recently resolved</h2>
+    {% if recent %}
+    <table>
+      <thead><tr><th>ID</th><th>Name</th><th>Severity</th><th>Took</th><th>Resolved</th></tr></thead>
+      <tbody>
+      {% for inc in recent %}
+      <tr><td class="id"><a href="/incidents/{{ inc.id }}">{{ ident(inc) }}</a></td><td>{{ inc.name }}</td>
+          <td>{{ sev(inc.severity_slug) }}</td><td class="nowrap">{{ dur(inc.created_at, inc.resolved_at) }}</td>
+          <td class="muted nowrap">{{ inc.resolved_at | ago }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}<div class="empty">Nothing resolved yet.</div>{% endif %}
+  </div>
+  <div>
+    <div class="card">
+      <h2>Last 30 days by severity</h2>
+      {% for s, n in by_sev %}
+      <div class="row mb"><div class="grow">{{ sev(s.slug) }}</div><strong>{{ n }}</strong></div>
+      {% endfor %}
+    </div>
+    <div class="card">
+      <h2>Open tasks <a href="/tasks" class="small">All tasks</a></h2>
+      {% for t in my_tasks %}
+      <div class="small mb">
+        <a href="/incidents/{{ t.incident_id }}?tab=tasks"><code>{{ ident(task_incidents[t.incident_id]) if t.incident_id in task_incidents else t.incident_id }}</code></a>
+        {{ t.title }}{% if t.assignee %} · <span class="muted">{{ t.assignee | person }}</span>{% endif %}
+        {% if t.due_at and t.due_at < now %}<span class="badge warn">overdue</span>{% endif %}
+      </div>
+      {% else %}<div class="muted">No open tasks.</div>{% endfor %}
+    </div>
+  </div>
+</div>
+{% endblock %}

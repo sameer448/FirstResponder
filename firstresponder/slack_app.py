@@ -21,12 +21,15 @@ def _now() -> datetime:
 
 
 def build_app(*, bolt: App, config: Config, service: IncidentService, engine=None) -> App:
+    """Handlers read service.config on every call, so settings saved in the
+    web UI apply at once. Only the slash command name needs a restart."""
+
     @bolt.command(config.slash_command)
     def on_command(ack, command, client, respond):
         ack()
         try:
-            handle_command(command, client=client, respond=respond, service=service, config=config, now=_now(),
-                           engine=engine)
+            handle_command(command, client=client, respond=respond, service=service, config=service.config,
+                           now=_now(), engine=engine)
         except Exception:
             log.exception("%s failed", config.slash_command)
             respond("Something went wrong. The details are in the FirstResponder log.")
@@ -34,10 +37,11 @@ def build_app(*, bolt: App, config: Config, service: IncidentService, engine=Non
     @bolt.action(re.compile(r"^fr_btn_"))
     def on_button(ack, body, action, client):
         ack()
+        value = action.get("value") or (action.get("selected_option") or {}).get("value", "")
         try:
-            handle_button(action["action_id"], action.get("value", ""), user_id=body["user"]["id"],
+            handle_button(action["action_id"], value, user_id=body["user"]["id"],
                           channel_id=body["channel"]["id"], trigger_id=body["trigger_id"], client=client,
-                          service=service, config=config, now=_now())
+                          service=service, config=service.config, now=_now())
         except Exception:
             log.exception("Button %s failed", action.get("action_id"))
 
@@ -49,15 +53,17 @@ def build_app(*, bolt: App, config: Config, service: IncidentService, engine=Non
         def on_form_change(ack, body, client):
             ack()
             try:
-                handle_form_change(body["view"], client=client, service=service, config=config, now=_now())
+                handle_form_change(body["view"], client=client, service=service, config=service.config,
+                                   now=_now())
             except Exception:
                 log.exception("Could not re-render the form")
 
-    for callback_id in (forms.DECLARE, forms.UPDATE, forms.RESOLVE, forms.ROLES, forms.NOTE):
+    for callback_id in (forms.DECLARE, forms.UPDATE, forms.RESOLVE, forms.ROLES, forms.NOTE, forms.TASKS):
         @bolt.view(callback_id)
         def on_submit(ack, body, view, client):
             user_id = body["user"]["id"]
-            handle_submission(view["callback_id"], view, user_id, service=service, config=config, now=_now(),
+            handle_submission(view["callback_id"], view, user_id, service=service, config=service.config,
+                              now=_now(),
                               ack=ack, notify=lambda text: client.chat_postMessage(channel=user_id, text=text))
 
     return bolt

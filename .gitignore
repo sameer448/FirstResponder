@@ -8,3 +8,5 @@ __pycache__/
 firstresponder.yaml
 # your own workflows live next to your config; examples are in examples/workflows
 /workflows/
+# docker compose: your real config folder
+/config/

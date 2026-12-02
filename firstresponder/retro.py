@@ -1,0 +1,102 @@
+"""A retrospective draft in Markdown, built from what FirstResponder recorded:
+facts, people, custom fields, the timeline and the follow-up tasks. The
+prompts at the end are for the team to fill in."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Callable
+
+from . import fields
+from .messages import duration
+
+
+def _md(text) -> str:
+    """Neutralise Markdown/HTML in recorded text so it cannot restyle the document."""
+    out = str(text or "").replace("\\", "\\\\")
+    for ch in "`*_[]<>|#":
+        out = out.replace(ch, "\\" + ch)
+    return out
+
+
+def build(inc, *, config, roles: dict, events, tasks, person: Callable[[str | None], str],
+          now: datetime) -> str:
+    ident = f"{config.identifier_prefix}-{inc.id}"
+    tz = config.tz
+
+    def when(dt: datetime | None) -> str:
+        return dt.astimezone(tz).strftime("%Y-%m-%d %H:%M %Z") if dt else "–"
+
+    sev = config.severity(inc.severity_slug)
+    itype = config.incident_type(inc.type_slug)
+    status = config.status(inc.status_slug)
+    end = inc.resolved_at or now
+    lines = [
+        f"# {ident}: {_md(inc.name)}",
+        "",
+        f"- **Severity:** {_md(sev.name if sev else inc.severity_slug)}",
+        f"- **Type:** {_md(itype.name if itype else inc.type_slug)}",
+        f"- **Status:** {_md(status.name if status else inc.status_slug)}",
+        f"- **Declared:** {when(inc.created_at)} by {_md(person(inc.declared_by))}",
+        f"- **Resolved:** {when(inc.resolved_at)}" if inc.resolved_at else "- **Resolved:** not yet",
+        f"- **Duration:** {duration(end - inc.created_at)}{'' if inc.resolved_at else ' (still open)'}",
+        f"- **Updates posted:** {inc.update_count or 0}",
+        "",
+        "## People",
+        "",
+        f"- **Incident Lead:** {_md(person(inc.lead_id))}",
+    ]
+    lines += [f"- **{_md(r.name)}:** {_md(person(roles.get(r.slug)))}" for r in config.roles if roles.get(r.slug)]
+    lines += ["", "## Summary", "", _md(inc.summary) or "_No summary._", ""]
+    if inc.resolution:
+        lines += ["## Resolution", "", _md(inc.resolution), ""]
+
+    values = inc.custom_fields or {}
+    shown = [f for f in fields.active_fields(config.custom_fields, inc.type_slug, inc.severity_slug, values)
+             if values.get(f.slug) not in (None, "", [])]
+    if shown:
+        lines += ["## Details", ""]
+        for f in shown:
+            value = values[f.slug]
+            if f.type == "user":
+                value = person(value)
+            elif f.type == "multi_user":
+                value = ", ".join(person(u) for u in value)
+            else:
+                value = fields.plain(value)
+            lines.append(f"- **{_md(f.name)}:** {_md(value)}")
+        lines.append("")
+
+    lines += ["## Timeline", "", "| Time | Who | What |", "| --- | --- | --- |"]
+    for e in events:
+        what = _md(e.text).replace("\n", " ")
+        lines.append(f"| {when(e.at)} | {_md(person(e.actor)) if e.actor else ''} | {what} |")
+    lines.append("")
+
+    lines += ["## Follow-up tasks", ""]
+    if tasks:
+        for t in tasks:
+            meta = []
+            if t.assignee:
+                meta.append(f"owner {person(t.assignee)}")
+            if t.due_at:
+                meta.append(f"due {t.due_at.astimezone(tz):%Y-%m-%d}")
+            if t.is_done:
+                meta.append(f"done {t.done_at.astimezone(tz):%Y-%m-%d}")
+            lines.append(f"- [{'x' if t.is_done else ' '}] {_md(t.title)}" + (f" ({_md(', '.join(meta))})" if meta else ""))
+    else:
+        lines.append("_No tasks were recorded._")
+    lines += [
+        "",
+        "## Discussion",
+        "",
+        "### What went well?",
+        "",
+        "### What could have gone better?",
+        "",
+        "### Where did we get lucky?",
+        "",
+        "### What will we change? (add each as a task)",
+        "",
+    ]
+    return "\n".join(lines)

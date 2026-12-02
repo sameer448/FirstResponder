@@ -25,10 +25,12 @@ class PinnedMessageTest(unittest.TestCase):
         kickoff = self.s.posts_to("C0INCIDENT")[0]["blocks"]
         buttons = actions_block(kickoff)["elements"]
         self.assertEqual([b["action_id"] for b in buttons],
-                         [messages.BTN_UPDATE, messages.BTN_ROLES, messages.BTN_NOTE,
-                          messages.BTN_TIMELINE, messages.BTN_RESOLVE])
-        self.assertTrue(all(b["value"] == str(self.inc.id) for b in buttons))
-        fields = str(kickoff[1]["fields"])
+                         [messages.BTN_UPDATE, messages.BTN_ROLES, messages.BTN_TASKS, messages.BTN_NOTE,
+                          messages.BTN_LINK, messages.BTN_RESOLVE, messages.BTN_MORE])
+        self.assertTrue(all(b["value"] == str(self.inc.id) for b in buttons if b["type"] == "button"))
+        self.assertEqual(buttons[-1]["options"][0]["value"], f"timeline:{self.inc.id}")
+        self.assertEqual(buttons[4]["url"], "https://zoom.us/j/1?pwd=x")
+        fields = str([b for b in kickoff if b.get("fields")][0]["fields"])
         for role in ("Incident Lead", "Communications Lead", "Technical Lead", "Scribe"):
             self.assertIn(role, fields)
 
@@ -47,7 +49,7 @@ class PinnedMessageTest(unittest.TestCase):
         self.svc.resolve(self.inc.id, "done", "U0D")
         edit = self.s.called("chat_update")[-1]["blocks"]
         self.assertIsNone(actions_block(edit))
-        self.assertIn("Resolved after 45m", str(edit))
+        self.assertIn("*Resolved* after 45m", str(edit))
 
 
 class RolesTest(unittest.TestCase):
@@ -64,7 +66,7 @@ class RolesTest(unittest.TestCase):
         self.assertEqual(self.svc.roles(self.inc.id), {"comms": "U0COMMS"})
         post = self.s.posts_to("C0INCIDENT")[-1]["text"]
         self.assertIn("Incident Lead: <@U0DECLARER> → <@U0LEAD>", post)
-        self.assertIn("Communications Lead: nobody yet → <@U0COMMS>", post)
+        self.assertIn("Communications Lead: _unassigned_ → <@U0COMMS>", post)
         self.assertIn("<@U0COMMS>", str(self.s.called("chat_update")[-1]["blocks"]))
         self.assertIn("Communications Lead", self.svc.timeline(self.inc.id))
 

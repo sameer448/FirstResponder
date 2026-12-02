@@ -1,0 +1,53 @@
+{% extends "settings/_layout.html" %}
+{% from "macros.html" import csrf_field with context %}
+{% block settings %}
+<div class="card flush">
+  <h2 class="pad">Outbound webhooks</h2>
+  <p class="muted pad">Every matching event is POSTed as signed JSON (HMAC-SHA256) and retried for about 7 hours.</p>
+  {% if hooks %}
+  <table>
+    <thead><tr><th>Name</th><th>URL</th><th>Secret from</th><th>Events</th><th></th></tr></thead>
+    <tbody>
+    {% for h in hooks %}
+    <tr><td><strong>{{ h.name }}</strong></td><td class="small"><code>{{ h.url }}</code></td><td class="small"><code>{{ h.secret_env }}</code></td>
+      <td class="small">{{ h.events | join(', ') if h.events else 'all' }}</td>
+      <td class="right nowrap"><a class="btn small" href="/settings/webhooks?edit={{ h.name }}">Edit</a>
+        <form class="inline" method="post" action="/settings/webhooks/{{ h.name }}/delete" data-confirm="Delete the {{ h.name }} webhook?">{{ csrf_field() }}<button class="btn small danger">Delete</button></form></td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<div class="empty">No webhooks.</div>{% endif %}
+</div>
+
+<form class="card" method="post" action="/settings/webhooks">
+  {{ csrf_field() }}
+  <input type="hidden" name="original" value="{{ edit.name if edit }}">
+  <h2>{{ 'Edit ' ~ edit.name if edit else 'Add a webhook' }}</h2>
+  <div class="row">
+    <div class="grow field"><label for="wn">Name</label><input id="wn" type="text" name="name" value="{{ edit.name if edit }}" required placeholder="siem"></div>
+    <div class="grow field"><label for="wu">URL</label><input id="wu" type="url" name="url" value="{{ edit.url if edit }}" required placeholder="https://siem.example.com/hooks/firstresponder"></div>
+    <div class="grow field"><label for="ws">Secret environment variable</label><input id="ws" type="text" name="secret_env" value="{{ edit.secret_env if edit }}" required placeholder="WEBHOOK_SIEM_SECRET">
+      <div class="help">The secret itself stays in .env, never in settings.</div></div>
+  </div>
+  <div class="field"><label>Events (none ticked: all)</label><div class="checks">
+    {% for e in event_types %}<label class="check"><input type="checkbox" name="event_{{ e }}" {{ 'checked' if edit and e in edit.events }}> <code>{{ e }}</code></label>{% endfor %}
+  </div></div>
+  <div class="actions"><button class="btn primary">Save webhook</button>{% if edit %}<a class="btn" href="/settings/webhooks">Cancel</a>{% endif %}</div>
+</form>
+
+<div class="card flush">
+  <h2 class="pad">Recent deliveries</h2>
+  {% if deliveries %}
+  <table>
+    <thead><tr><th>#</th><th>Webhook</th><th>Event</th><th>Status</th><th>Attempts</th><th>Last error</th></tr></thead>
+    <tbody>
+    {% for d in deliveries %}
+    <tr><td class="id">{{ d.id }}</td><td>{{ d.webhook }}</td><td class="id">{{ d.event_id }}</td>
+      <td><span class="badge {{ 'done' if d.status == 'delivered' else ('warn' if d.status == 'pending' else 'open') }}">{{ d.status }}</span></td>
+      <td>{{ d.attempts }}</td><td class="small muted">{{ d.last_error }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<div class="empty">Nothing sent yet.</div>{% endif %}
+</div>
+{% endblock %}

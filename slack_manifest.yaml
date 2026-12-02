@@ -11,14 +11,14 @@ features:
   slash_commands:
     - command: /ir
       description: Declare or manage an incident
-      usage_hint: "[type] | update | lead @person | note <text> | timeline | resolve | help"
+      usage_hint: "[type] | update | roles | task <text> | tasks | note <text> | timeline | resolve | help"
       should_escape: true
 oauth_config:
   scopes:
     bot:
       - commands
       - chat:write          # kickoff, updates, reminders, DMs to the declarer
-      - groups:write        # create private incident channels and invite people
+      - groups:write        # create private incident channels, invite people, set the topic
       - groups:read
       - channels:manage     # only used if channel.private is false
       - bookmarks:write

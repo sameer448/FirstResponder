@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in · FirstResponder</title>
+  <link rel="stylesheet" href="/static/app.css?v={{ version }}">
+</head>
+<body>
+<div class="login">
+  <div class="card">
+    <div class="brand"><span class="logo">▲</span> FirstResponder</div>
+    <p class="muted right small">v{{ version }}</p>
+    {% if error %}<div class="flash error">{{ error }}</div>{% endif %}
+    {% if no_users %}
+    <div class="flash warn">No accounts yet. On the server, run:<br>
+      <code>python -m firstresponder user create admin --role admin</code></div>
+    {% endif %}
+    <form method="post" action="/login">
+      <input type="hidden" name="next" value="{{ next }}">
+      <div class="field"><label for="u">User name</label>
+        <input id="u" type="text" name="username" autocomplete="username" autofocus required></div>
+      <div class="field"><label for="p">Password</label>
+        <input id="p" type="password" name="password" autocomplete="current-password" required></div>
+      <button class="btn primary">Sign in</button>
+    </form>
+  </div>
+</div>
+</body>
+</html>

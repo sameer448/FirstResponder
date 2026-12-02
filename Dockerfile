@@ -6,5 +6,6 @@ COPY firstresponder ./firstresponder
 RUN useradd --create-home app
 USER app
 ENV FIRSTRESPONDER_CONFIG=/config/firstresponder.yaml
-# Socket Mode: no ports to expose. Run exactly one replica.
+# Slack uses Socket Mode (outbound only). 8080 is the optional web UI / API. Run exactly one replica.
+EXPOSE 8080
 CMD ["python", "-m", "firstresponder"]

@@ -1,0 +1,27 @@
+{% extends "settings/_layout.html" %}
+{% from "macros.html" import csrf_field with context %}
+{% block settings %}
+<div class="card flush">
+  <h2 class="pad">Incident types <a class="btn small primary" href="/settings/types/new">+ New type</a></h2>
+  <p class="muted pad">Each type decides who is invited, which playbooks are bookmarked and whether a Zoom bridge is created.</p>
+  <table>
+    <thead><tr><th>Name</th><th>Slug</th><th>Invites</th><th>Bookmarks</th><th>Zoom</th><th>Incidents</th><th></th></tr></thead>
+    <tbody>
+    {% for t in types %}
+    <tr>
+      <td><a href="/settings/types/{{ t.slug }}"><strong>{{ t.name }}</strong></a>{% if config.default_incident_type == t.slug %} <span class="badge plain">default</span>{% endif %}</td>
+      <td><code>{{ t.slug }}</code></td>
+      <td class="small">{{ t.invite_users | length }} people, {{ t.invite_groups | length }} groups</td>
+      <td class="small">{{ t.bookmarks | length }}</td>
+      <td class="small">{{ 'yes' if t.zoom else 'no' }}</td>
+      <td class="small">{{ counts.get(t.slug, 0) }}</td>
+      <td class="right nowrap"><a class="btn small" href="/settings/types/{{ t.slug }}">Edit</a>
+        {% if not counts.get(t.slug) %}
+        <form class="inline" method="post" action="/settings/types/{{ t.slug }}/delete" data-confirm="Delete the {{ t.name }} type?">{{ csrf_field() }}<button class="btn small danger">Delete</button></form>
+        {% endif %}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

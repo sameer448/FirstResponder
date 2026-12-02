@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi.responses import PlainTextResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
@@ -20,7 +21,7 @@ from . import __version__, fields
 from .apikeys import verify_key
 from .events import incident_dict, payload_from_stored
 from .forms import Declaration, Update
-from .service import IncidentError, IncidentService
+from .service import IncidentError, IncidentService, task_dict
 
 _SLACK_USER = re.compile(r"^[UW][A-Z0-9]{2,}$")
 
@@ -56,6 +57,16 @@ class ResolveIn(BaseModel):
     custom_fields: dict[str, Any] = Field(default_factory=dict)
 
 
+class TaskIn(BaseModel):
+    title: str = Field(min_length=1, max_length=300)
+    assignee: str | None = Field(None, description="Slack user ID")
+    due_at: datetime | None = None
+
+
+class TaskPatch(BaseModel):
+    done: bool
+
+
 class RolesIn(BaseModel):
     lead: str | None = None
     roles: dict[str, str | None] = Field(default_factory=dict)
@@ -65,10 +76,19 @@ def _aware(value: datetime) -> datetime:
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
-def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None = None, engine=None) -> FastAPI:
-    config, repo = service.config, service.repo
+def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None = None, engine=None,
+               app: FastAPI | None = None) -> FastAPI:
+    """Settings are read from service.config on every request, so changes
+    saved in the web UI apply to the API at once."""
+    repo = service.repo
     clock = clock or (lambda: datetime.now(timezone.utc))
-    app = FastAPI(title="FirstResponder API", version=__version__)
+    app = app or FastAPI(title="FirstResponder API", version=__version__)
+
+    class _Live:
+        def __getattr__(self, name):
+            return getattr(service.config, name)
+
+    config = _Live()
     bearer = HTTPBearer(auto_error=False)
 
     def require(write: bool):
@@ -94,7 +114,7 @@ def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None
         return inc
 
     def show(inc) -> dict:
-        return incident_dict(inc, config, repo.roles(inc.id))
+        return incident_dict(inc, service.config, repo.roles(inc.id))
 
     def check_slug(kind: str, value: str | None, lookup) -> None:
         if value is not None and lookup(value) is None:
@@ -233,6 +253,38 @@ def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None
         assignments.update(body.roles)
         assignments["lead"] = body.lead or inc.lead_id
         return {"incident": show(run(lambda: service.assign_roles(incident_id, assignments, actor(key))))}
+
+    @app.get("/api/v1/incidents/{incident_id}/tasks")
+    def list_tasks(incident_id: int, key=Depends(reader)):
+        load(incident_id)
+        return {"tasks": [task_dict(t) for t in repo.tasks(incident_id)]}
+
+    @app.get("/api/v1/tasks")
+    def all_tasks(state: Literal["open", "done", "all"] = "open", assignee: str | None = None,
+                  limit: int = Query(200, ge=1, le=1000), key=Depends(reader)):
+        return {"tasks": [task_dict(t) for t in repo.tasks(state=state, assignee=assignee, limit=limit)]}
+
+    @app.post("/api/v1/incidents/{incident_id}/tasks", status_code=201)
+    def add_task(incident_id: int, body: TaskIn, key=Depends(writer)):
+        load(incident_id)
+        check_user(body.assignee, "assignee")
+        due = _aware(body.due_at) if body.due_at else None
+        task = run(lambda: service.add_task(incident_id, body.title, actor(key), assignee=body.assignee, due_at=due))
+        return {"task": task_dict(task)}
+
+    @app.patch("/api/v1/tasks/{task_id}")
+    def patch_task(task_id: int, body: TaskPatch, key=Depends(writer)):
+        if repo.task(task_id) is None:
+            raise HTTPException(404, "No such task")
+        return {"task": task_dict(run(lambda: service.set_task_done(task_id, body.done, actor(key))))}
+
+    @app.get("/api/v1/incidents/{incident_id}/retrospective", response_class=PlainTextResponse)
+    def get_retro(incident_id: int, key=Depends(reader)):
+        from . import retro
+
+        inc = load(incident_id)
+        return retro.build(inc, config=service.config, roles=repo.roles(inc.id), events=repo.events(inc.id),
+                           tasks=repo.tasks(inc.id), person=lambda u: u or "unassigned", now=clock())
 
     @app.post("/api/v1/incidents/{incident_id}/resolve")
     def resolve(incident_id: int, body: ResolveIn, key=Depends(writer)):

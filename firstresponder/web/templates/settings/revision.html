@@ -1,0 +1,12 @@
+{% extends "settings/_layout.html" %}
+{% from "macros.html" import csrf_field with context %}
+{% block settings %}
+<div class="card">
+  <h2>Revision {{ rev.id }} <a class="btn small" href="/settings/history">Back</a></h2>
+  <dl class="kv"><dt>When</dt><dd>{{ rev.at | local('%Y-%m-%d %H:%M %Z') }}</dd><dt>Who</dt><dd>{{ rev.actor }}</dd>
+    <dt>File</dt><dd><code>{{ rev.target }}</code></dd><dt>Change</dt><dd>{{ rev.summary }}</dd></dl>
+  {% if rev.content %}<pre class="out">{{ rev.content }}</pre>{% else %}<p class="muted">The file was deleted in this change.</p>{% endif %}
+  <form method="post" action="/settings/history/{{ rev.id }}/restore" data-confirm="Restore this version? It is checked first, then applied at once.">
+    {{ csrf_field() }}<button class="btn primary">Restore this version</button></form>
+</div>
+{% endblock %}
