@@ -27,6 +27,8 @@
   'roles': ['M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z', 'M2 21a7 7 0 0 1 14 0', 'M16 3.5a4 4 0 0 1 0 7.5', 'M22 21a7 7 0 0 0-4-6.3'],
   'error': ['M12 3.5 2.5 20h19L12 3.5z', 'M12 10v4.5', 'M12 17.3v.2'],
   'trend': ['M3 17l6-6 4 4 8-8', 'M15 7h6v6'],
+  'arrow': ['M5 12h14', 'm13 6 6 6-6 6'],
+  'zap': ['M13 2 4 14h7l-1 8 9-12h-7z'],
 } %}
 
 {% macro icon(name, cls='') -%}
@@ -36,7 +38,7 @@
 {% macro csrf_field() %}<input type="hidden" name="csrf" value="{{ csrf }}">{% endmacro %}
 
 {% macro sev(slug) -%}
-<span class="pill s{{ sev_rank(slug) }}"><span class="dot"></span>{{ sev_name(slug) }}</span>
+<span class="sev s{{ sev_rank(slug) }}" title="{{ sev_name(slug) }}">{{ sev_short(slug) }}</span>
 {%- endmacro %}
 
 {% macro status(inc) -%}

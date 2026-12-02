@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% from "macros.html" import sev, status, person, avatar, task_box, csrf_field, icon, private_pill with context %}
 {% block title %}{{ ident(inc) }} {{ inc.name }}{% endblock %}
-{% block crumbs %}<a href="/incidents">Incidents</a> <span>/</span> <span class="inc-id">{{ ident(inc) }}</span>{% endblock %}
+{% block crumbs %}<a href="/incidents">Incidents</a><span class="sep">/</span><span class="here">{{ ident(inc) }}</span>{% endblock %}
 {% block topactions %}
   {% if slack_url(inc) %}<a class="btn" href="{{ slack_url(inc) }}" target="_blank" rel="noopener noreferrer">{{ icon('hash') }} Open in Slack</a>{% endif %}
   <a class="btn" href="/incidents/{{ inc.id }}/retro.md">{{ icon('download') }} Retrospective</a>
@@ -11,20 +11,28 @@
 {% set kind_icons = {'declared': 'alert', 'update': 'update', 'lead': 'lead', 'roles': 'roles', 'note': 'note',
                      'field': 'pencil', 'task': 'tasks', 'task_done': 'tick', 'resolved': 'flag', 'error': 'error',
                      'overdue': 'hourglass', 'alert': 'bell'} %}
-<div class="inc-head">
-  <div>
-    <h1>{{ inc.name }}</h1>
-    <div class="tags">{{ sev(inc.severity_slug) }} {{ status(inc) }} {{ private_pill(inc) }}
-      <span class="pill plain">{{ type_name(inc.type_slug) }}</span>
-      <span class="muted small">Declared {{ inc.created_at | local }} · {{ 'took' if inc.resolved_at else 'open for' }} {{ dur(inc.created_at, inc.resolved_at) }}</span></div>
+<section class="inc-band">
+  <div class="top">
+    <div>
+      <div class="eyebrow"><span class="inc-id">{{ ident(inc) }}</span> · {{ type_name(inc.type_slug) }}</div>
+      <h1>{{ inc.name }}</h1>
+      <div class="tags">{{ sev(inc.severity_slug) }} {{ status(inc) }} {{ private_pill(inc) }}
+        {% if inc.is_open and inc.next_update_at and inc.next_update_at < now %}<span class="pill warn">{{ icon('hourglass', 'sm') }} Update overdue</span>{% endif %}</div>
+    </div>
   </div>
-</div>
-
-<nav class="tabs mt">
-  {% for key, label, n in [('overview', 'Overview', None), ('timeline', 'Timeline', timeline | length), ('tasks', 'Tasks', tasks | length), ('workflows', 'Workflow runs', runs | length), ('retro', 'Retrospective', None)] %}
-  <a href="?tab={{ key }}" class="{{ 'on' if tab == key }}">{{ label }}{% if n %} <span class="n">{{ n }}</span>{% endif %}</a>
-  {% endfor %}
-</nav>
+  <div class="facts">
+    <div>Incident lead<strong>{{ inc.lead_id | person if inc.lead_id else 'Unassigned' }}</strong></div>
+    <div>Declared<strong>{{ inc.created_at | local('%b %d, %H:%M') }}</strong></div>
+    <div>{{ 'Time to resolve' if inc.resolved_at else 'Duration' }}<strong>{{ dur(inc.created_at, inc.resolved_at) }}</strong></div>
+    {% if inc.is_open %}<div>Next update<strong>{{ inc.next_update_at | local('%H:%M') if inc.next_update_at else '–' }}</strong></div>{% endif %}
+    <div>Follow-ups<strong>{{ done }} / {{ tasks | length }} done</strong></div>
+  </div>
+  <nav class="tabs">
+    {% for key, label, n in [('overview', 'Overview', None), ('timeline', 'Timeline', timeline | length), ('tasks', 'Follow-ups', tasks | length), ('workflows', 'Workflow runs', runs | length), ('retro', 'Retrospective', None)] %}
+    <a href="?tab={{ key }}" class="{{ 'on' if tab == key }}">{{ label }}{% if n %} <span class="n">{{ n }}</span>{% endif %}</a>
+    {% endfor %}
+  </nav>
+</section>
 
 <div class="grid detail">
   <div>
@@ -62,7 +70,7 @@
         {% for e in events %}
         <li><span class="node k-{{ e.kind }}" title="{{ e.kind | replace('_', ' ') }}">{{ icon(kind_icons.get(e.kind, 'note')) }}</span>
           <div class="body"><div class="line">{% if e.actor %}<strong>{{ e.actor | person }}</strong>{% endif %}
-            <span class="muted small">{{ e.kind | replace('_', ' ') }}</span><span class="when">{{ e.at | local('%H:%M') }}</span></div>
+            <span class="kind">{{ e.kind | replace('_', ' ') }}</span><span class="when">{{ e.at | local('%H:%M') }}</span></div>
             <div class="text">{{ e.text | readable }}</div></div></li>
         {% endfor %}
       </ul>
@@ -79,7 +87,7 @@
 
   {% elif tab == 'tasks' %}
     <div class="card flush">
-      <div class="card-head"><h2>Tasks <span class="muted">{{ done }} of {{ tasks | length }} done</span></h2></div>
+      <div class="card-head"><h2>Follow-ups</h2><span class="meta">{{ done }} of {{ tasks | length }} done</span></div>
       {% if tasks %}
       <div class="pad"><div class="bar mb"><span class="w{{ ((done / tasks|length * 10) | round(0, 'floor') | int) * 10 }}"></span></div></div>
       {% for t in tasks | sort(attribute='is_done') %}
@@ -139,31 +147,33 @@
   <aside>
     <div class="card flush">
       <div class="card-head"><h2>Properties</h2><span class="inc-id">{{ ident(inc) }}</span></div>
-      <div class="props">
+      <div class="props"><div class="grp">
         <div class="p"><span>Severity</span><span>{{ sev(inc.severity_slug) }}</span></div>
         <div class="p"><span>Status</span><span>{{ status(inc) }}</span></div>
         <div class="p"><span>Type</span><span>{{ type_name(inc.type_slug) }}</span></div>
         {% if inc.is_open and inc.next_update_at %}
         <div class="p"><span>Next update</span><span>{{ inc.next_update_at | local }}{% if inc.next_update_at < now %} <span class="pill warn">overdue</span>{% else %} <span class="muted small">{{ inc.next_update_at | ago }}</span>{% endif %}</span></div>
         {% endif %}
-        <div class="sep"></div>
+      </div><div class="grp">
         <div class="p"><span>Incident Lead</span><span>{{ person(inc.lead_id) }}</span></div>
         {% for name, uid in roles %}<div class="p"><span>{{ name }}</span><span>{{ person(uid) }}</span></div>{% endfor %}
         <div class="p"><span>Declared by</span><span>{{ person(inc.declared_by) }}</span></div>
-        <div class="sep"></div>
+      </div><div class="grp">
         <div class="p"><span>Declared</span><span>{{ inc.created_at | local }}</span></div>
         {% if inc.resolved_at %}<div class="p"><span>Resolved</span><span>{{ inc.resolved_at | local }}</span></div>{% endif %}
         <div class="p"><span>Duration</span><span>{{ dur(inc.created_at, inc.resolved_at) }}</span></div>
         <div class="p"><span>Updates</span><span>{{ inc.update_count }}</span></div>
-        <div class="p"><span>Tasks</span><span>{{ done }} of {{ tasks | length }} done</span></div>
-        {% if fields %}<div class="sep"></div>
-        {% for name, value in fields %}<div class="p"><span>{{ name }}</span><span>{{ value }}</span></div>{% endfor %}{% endif %}
+        <div class="p"><span>Follow-ups</span><span>{{ done }} of {{ tasks | length }} done</span></div>
       </div>
+        {% if fields %}<div class="grp">
+        {% for name, value in fields %}<div class="p"><span>{{ name }}</span><span>{{ value }}</span></div>{% endfor %}</div>{% endif %}
+      </div>
+      <div class="card-head"><h2>Links</h2></div>
       <div class="links">
-        {% if slack_url(inc) %}<a href="{{ slack_url(inc) }}" target="_blank" rel="noopener noreferrer">{{ icon('hash', 'sm') }} {{ inc.channel_name or 'Slack channel' }}</a>{% endif %}
-        {% if inc.zoom_url %}<a href="{{ inc.zoom_url }}" target="_blank" rel="noopener noreferrer">{{ icon('video', 'sm') }} Join the bridge</a>{% endif %}
-        {% for b in (itype.bookmarks if itype else []) %}<a href="{{ b.url }}" target="_blank" rel="noopener noreferrer">{{ icon('doc', 'sm') }} {{ b.title }}</a>{% endfor %}
-        {% for b in config.default_bookmarks %}<a href="{{ b.url }}" target="_blank" rel="noopener noreferrer">{{ icon('doc', 'sm') }} {{ b.title }}</a>{% endfor %}
+        {% if slack_url(inc) %}<a href="{{ slack_url(inc) }}" target="_blank" rel="noopener noreferrer">{{ icon('hash', 'sm') }} {{ inc.channel_name or 'Slack channel' }}<span class="ext">{{ icon('external', 'sm') }}</span></a>{% endif %}
+        {% if inc.zoom_url %}<a href="{{ inc.zoom_url }}" target="_blank" rel="noopener noreferrer">{{ icon('video', 'sm') }} Join the bridge<span class="ext">{{ icon('external', 'sm') }}</span></a>{% endif %}
+        {% for b in (itype.bookmarks if itype else []) %}<a href="{{ b.url }}" target="_blank" rel="noopener noreferrer">{{ icon('doc', 'sm') }} {{ b.title }}<span class="ext">{{ icon('external', 'sm') }}</span></a>{% endfor %}
+        {% for b in config.default_bookmarks %}<a href="{{ b.url }}" target="_blank" rel="noopener noreferrer">{{ icon('doc', 'sm') }} {{ b.title }}<span class="ext">{{ icon('external', 'sm') }}</span></a>{% endfor %}
       </div>
     </div>
   </aside>

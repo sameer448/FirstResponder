@@ -1,37 +1,38 @@
 {% extends "base.html" %}
 {% from "macros.html" import sev, status, person, avatar, icon, private_pill with context %}
-{% block title %}Dashboard{% endblock %}
-{% block crumbs %}Dashboard{% endblock %}
+{% block title %}Overview{% endblock %}
+{% block crumbs %}<span class="here">Overview</span>{% endblock %}
 {% block body %}
 <div class="head">
-  <div><h1>Good to see you, {{ user.username }}</h1>
-    <div class="sub">{% if stats.open %}{{ stats.open }} incident{{ 's' if stats.open != 1 }} open right now.{% else %}All clear: no open incidents.{% endif %}</div></div>
-  <a class="btn" href="/incidents?state=open">{{ icon('alert') }} Open incidents</a>
+  <div><h1>Overview</h1><div class="sub">Incident activity across your organization · last 30 days unless noted</div></div>
+  <div class="actions"><a class="btn" href="/tasks">{{ icon('tasks', 'sm') }} Follow-ups</a>
+    <a class="btn primary" href="/incidents?state=open">{{ icon('alert', 'sm') }} Active incidents</a></div>
 </div>
 
 <div class="stats">
-  <div class="stat {{ 'alert' if stats.open }}"><div class="l">{{ icon('alert', 'sm') }} Open incidents</div><div class="n">{{ stats.open }}</div>
-    <div class="d">{{ stats.late_updates }} with an overdue update</div></div>
-  <div class="stat"><div class="l">{{ icon('trend', 'sm') }} Declared, last 30 days</div><div class="n">{{ stats.month }}</div>
-    <div class="d">{% if stats.month_delta > 0 %}{{ stats.month_delta }} more than the 30 days before{% elif stats.month_delta < 0 %}{{ -stats.month_delta }} fewer than the 30 days before{% else %}Same as the 30 days before{% endif %}</div></div>
-  <div class="stat"><div class="l">{{ icon('clock', 'sm') }} Mean time to resolve</div><div class="n">{{ stats.mttr }}</div>
-    <div class="d">Incidents resolved in the last 30 days</div></div>
-  <div class="stat {{ 'alert' if stats.overdue_tasks }}"><div class="l">{{ icon('tasks', 'sm') }} Open tasks</div><div class="n">{{ stats.open_tasks }}</div>
-    <div class="d">{{ stats.overdue_tasks }} overdue</div></div>
+  <div class="stat {{ 'alert' if stats.open }}"><div class="l">Active incidents</div><div class="n">{{ stats.open }}</div>
+    <div class="d">{% if stats.late_updates %}<span class="delta up">{{ stats.late_updates }}</span> with an overdue update{% else %}All updates on time{% endif %}</div></div>
+  <div class="stat"><div class="l">Incidents declared</div><div class="n">{{ stats.month }}</div>
+    <svg class="spark" viewBox="0 0 {{ spark.width }} {{ spark.height }}" aria-hidden="true"><path class="area" d="{{ spark.area }}"/><path d="{{ spark.line }}"/></svg>
+    <div class="d">{% if stats.month_delta > 0 %}<span class="delta up">▲ {{ stats.month_delta }}</span>{% elif stats.month_delta < 0 %}<span class="delta down">▼ {{ -stats.month_delta }}</span>{% else %}<span class="delta flat">0</span>{% endif %} vs previous 30 days</div></div>
+  <div class="stat"><div class="l">Mean time to resolve</div><div class="n">{{ stats.mttr }}</div>
+    <div class="d">Across incidents resolved</div></div>
+  <div class="stat {{ 'alert' if stats.overdue_tasks }}"><div class="l">Open follow-ups</div><div class="n">{{ stats.open_tasks }}</div>
+    <div class="d">{% if stats.overdue_tasks %}<span class="delta up">{{ stats.overdue_tasks }}</span> past due{% else %}None past due{% endif %}</div></div>
 </div>
 
 <div class="grid two">
   <div>
     <div class="card flush">
-      <div class="card-head"><h2>Active incidents</h2><a class="small" href="/incidents?state=open">View all</a></div>
+      <div class="card-head"><h2>Active incidents</h2><a class="small" href="/incidents?state=open">View all {{ icon('arrow', 'sm') }}</a></div>
       {% if open_incidents %}
       <table>
-        <thead><tr><th>Incident</th><th>Severity</th><th>Status</th><th>Lead</th><th class="right">Open for</th></tr></thead>
+        <thead><tr><th>Incident</th><th>Severity</th><th>Status</th><th>Lead</th><th class="right">Duration</th></tr></thead>
         <tbody>
         {% for inc in open_incidents[:10] %}
-        <tr class="clickable">
+        <tr class="clickable sev-row s{{ sev_rank(inc.severity_slug) }}">
           <td><a class="title row-link" href="/incidents/{{ inc.id }}">{{ inc.name }}</a>
-            <div class="meta"><span class="inc-id">{{ ident(inc) }}</span> · {{ type_name(inc.type_slug) }}{% if inc.is_private %} · {{ icon('lock', 'sm') }} private{% endif %}</div></td>
+            <div class="meta"><span class="inc-id">{{ ident(inc) }}</span><span class="dot-sep"></span>{{ type_name(inc.type_slug) }}{% if inc.is_private %}<span class="dot-sep"></span>{{ icon('lock', 'sm') }} Private{% endif %}</div></td>
           <td>{{ sev(inc.severity_slug) }}</td>
           <td>{{ status(inc) }}</td>
           <td>{{ person(inc.lead_id) }}</td>
@@ -41,16 +42,16 @@
         </tbody>
       </table>
       {% else %}
-      <div class="empty">{{ icon('tick') }}<div>No open incidents.</div></div>
+      <div class="empty"><span class="ico">{{ icon('tick') }}</span><strong>No active incidents</strong>Everything is operating normally.</div>
       {% endif %}
     </div>
 
     <div class="card flush">
-      <div class="card-head"><h2>Incidents per week</h2><span class="muted small">last 12 weeks · {{ chart.total }} total</span></div>
+      <div class="card-head"><h2>Incidents declared per week</h2><span class="meta">Last 12 weeks · {{ chart.total }} total</span></div>
       <div class="chart">
         <svg viewBox="0 0 {{ chart.width }} {{ chart.height }}" role="img" aria-label="Incidents declared per week over the last 12 weeks">
           {% for t in chart.ticks %}
-          <line class="grid-line" x1="{{ chart.left }}" x2="{{ chart.width }}" y1="{{ '%.1f' % t.y }}" y2="{{ '%.1f' % t.y }}"/>
+          <line class="grid-line {{ 'base' if loop.first }}" x1="{{ chart.left }}" x2="{{ chart.width }}" y1="{{ '%.1f' % t.y }}" y2="{{ '%.1f' % t.y }}"/>
           <text class="axis" x="{{ chart.left - 8 }}" y="{{ '%.1f' % (t.y + 3.5) }}" text-anchor="end">{{ t.value }}</text>
           {% endfor %}
           {% for b in chart.bars %}
@@ -63,7 +64,7 @@
           </g>
           {% endfor %}
         </svg>
-        <details><summary>Show as a table</summary>
+        <details><summary>View as table</summary>
           <table><thead><tr><th>Week of</th><th class="right">Incidents</th></tr></thead>
             <tbody>{% for w in weeks %}<tr><td>{{ w.label }}</td><td class="right">{{ w.count }}</td></tr>{% endfor %}</tbody></table>
         </details>
@@ -71,15 +72,17 @@
     </div>
 
     <div class="card flush">
-      <div class="card-head"><h2>Recently resolved</h2><a class="small" href="/incidents?state=resolved">View all</a></div>
+      <div class="card-head"><h2>Recently resolved</h2><a class="small" href="/incidents?state=resolved">View all {{ icon('arrow', 'sm') }}</a></div>
       {% if recent %}
       <table>
+        <thead><tr><th>Incident</th><th>Severity</th><th>Resolved</th><th class="right">Time to resolve</th></tr></thead>
         <tbody>
         {% for inc in recent %}
         <tr class="clickable">
-          <td><a class="title row-link" href="/incidents/{{ inc.id }}">{{ inc.name }}</a><div class="meta"><span class="inc-id">{{ ident(inc) }}</span> · resolved {{ inc.resolved_at | ago }}</div></td>
+          <td><a class="title row-link" href="/incidents/{{ inc.id }}">{{ inc.name }}</a><div class="meta"><span class="inc-id">{{ ident(inc) }}</span><span class="dot-sep"></span>{{ type_name(inc.type_slug) }}</div></td>
           <td>{{ sev(inc.severity_slug) }}</td>
-          <td class="right nowrap muted">took {{ dur(inc.created_at, inc.resolved_at) }}</td>
+          <td class="muted nowrap">{{ inc.resolved_at | ago }}</td>
+          <td class="right nowrap">{{ dur(inc.created_at, inc.resolved_at) }}</td>
         </tr>
         {% endfor %}
         </tbody>
@@ -90,19 +93,20 @@
 
   <div>
     <div class="card flush">
-      <div class="card-head"><h2>Needs attention</h2>{% if attention %}<span class="pill warn">{{ attention | length }}</span>{% endif %}</div>
+      <div class="card-head"><h2>Needs attention</h2>{% if attention %}<span class="pill warn">{{ attention | length }} items</span>{% endif %}</div>
       {% if attention %}
       <ul class="attention">
         {% for a in attention %}
-        <li>{{ icon('clock') }}<div class="what"><a href="/incidents/{{ a.inc.id }}"><strong>{{ ident(a.inc) }}</strong></a> {{ a.what }}
-          <div class="small muted">{{ a.since | ago }}</div></div></li>
+        <li><span class="ico">{{ icon('hourglass', 'sm') }}</span>
+          <div class="what"><a href="/incidents/{{ a.inc.id }}">{{ a.what }}</a>
+            <div class="sub"><span class="inc-id">{{ ident(a.inc) }}</span> · {{ a.inc.name }} · {{ a.since | ago }}</div></div></li>
         {% endfor %}
       </ul>
-      {% else %}<div class="empty">{{ icon('tick') }}<div>Nothing is overdue.</div></div>{% endif %}
+      {% else %}<div class="empty"><span class="ico">{{ icon('tick') }}</span><strong>You're all caught up</strong>No overdue updates or follow-ups.</div>{% endif %}
     </div>
 
-    <div class="card">
-      <h2>Last 30 days by severity</h2>
+    <div class="card flush">
+      <div class="card-head"><h2>By severity</h2><span class="meta">Last 30 days</span></div>
       <div class="sevbars">
         {% for s, n in by_sev %}
         <div class="r"><span>{{ sev(s.slug) }}</span>
@@ -113,15 +117,15 @@
     </div>
 
     <div class="card flush">
-      <div class="card-head"><h2>Open tasks</h2><a class="small" href="/tasks">View all</a></div>
+      <div class="card-head"><h2>Open follow-ups</h2><a class="small" href="/tasks">View all {{ icon('arrow', 'sm') }}</a></div>
       {% for t in my_tasks %}
       <div class="task">
         <div class="title"><div>{{ t.title }}</div>
-          <div class="small muted"><a href="/incidents/{{ t.incident_id }}?tab=tasks">{{ ident(task_incidents[t.incident_id]) }}</a>
-            {% if t.due_at %} · due {{ t.due_at | local('%b %d') }}{% if t.due_at < now %} <span class="pill warn">overdue</span>{% endif %}{% endif %}</div></div>
+          <div class="small muted"><a class="inc-id" href="/incidents/{{ t.incident_id }}?tab=tasks">{{ ident(task_incidents[t.incident_id]) }}</a>
+            {% if t.due_at %} · due {{ t.due_at | local('%b %d') }}{% if t.due_at < now %} <span class="pill warn">Past due</span>{% endif %}{% endif %}</div></div>
         {% if t.assignee %}{{ avatar(t.assignee) }}{% endif %}
       </div>
-      {% else %}<div class="empty">No open tasks.</div>{% endfor %}
+      {% else %}<div class="empty">No open follow-ups.</div>{% endfor %}
     </div>
   </div>
 </div>

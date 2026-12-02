@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% from "macros.html" import icon with context %}
 {% block title %}Workflow runs{% endblock %}
-{% block crumbs %}Workflow runs{% endblock %}
+{% block crumbs %}<span class="here">Workflow runs</span>{% endblock %}
 {% block body %}
 <div class="head"><div><h1>Workflow runs</h1><div class="sub">The last 200 runs and the result of every step.{% if view.can('admin') %} Manage workflows under <a href="/settings/workflows">Settings</a>.{% endif %}</div></div></div>
 <div class="card flush">

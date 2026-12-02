@@ -206,6 +206,7 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
                        readable=lambda text: retro.readable(text, people.name))
     env.globals.update(
         version=__version__, sev_rank=sev_rank, dur=dur, status_tone=status_tone, slack_url=slack_url,
+        sev_short=lambda s: name_of(cfg().severity, s).split(" - ")[0].split(" – ")[0][:12],
         sev_name=lambda s: name_of(cfg().severity, s), status_name=lambda s: name_of(cfg().status, s),
         type_name=lambda s: name_of(cfg().incident_type, s), ident=lambda inc: f"{cfg().identifier_prefix}-{inc.id}",
     )
@@ -472,6 +473,7 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
             count = sum(1 for i in incidents if first <= i.created_at.astimezone(cfg().tz).date() < first + timedelta(days=7))
             weeks.append({"label": first.strftime("%b %d"), "count": count})
         chart = bar_chart(weeks)
+        spark = sparkline([w["count"] for w in weeks])
         attention = []
         for inc in open_:
             if inc.next_update_at and inc.next_update_at < now:
@@ -482,9 +484,16 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
                 attention.append({"inc": by_id[t.incident_id], "what": f"Task overdue: {t.title}", "since": t.due_at})
         attention.sort(key=lambda a: a["since"])
         return render(request, view, "dashboard.html", open_incidents=open_, stats=stats, by_sev=by_sev,
-                      recent=recent, my_tasks=open_tasks[:8], task_incidents=by_id, weeks=weeks, chart=chart,
-                      attention=attention[:8],
+                      recent=recent, my_tasks=open_tasks[:8], task_incidents=by_id, weeks=weeks, chart=chart, spark=spark,
+                      attention=attention[:6],
                       sev_max=max([n for _, n in by_sev] + [1]))
+
+    def sparkline(values: list[int], width: int = 88, height: int = 30) -> dict:
+        top = max(values + [1])
+        step = width / max(len(values) - 1, 1)
+        pts = [(i * step, height - 2 - (height - 4) * v / top) for i, v in enumerate(values)]
+        line = "M" + " L".join(f"{x:.1f},{y:.1f}" for x, y in pts)
+        return {"line": line, "area": f"{line} L{width},{height} L0,{height} Z", "width": width, "height": height}
 
     def bar_chart(points: list[dict], width: int = 640, height: int = 170) -> dict:
         """SVG geometry for a single-series bar chart: thin bars, 4px rounded tops on a

@@ -1,36 +1,52 @@
 <!doctype html>
+{% from "macros.html" import icon %}
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Sign in · FirstResponder</title>
+  <link rel="preload" href="/static/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/static/app.css?v={{ version }}">
 </head>
 <body>
 <div class="login">
-  <div class="card">
-    <div class="brand"><span class="logo">▲</span> FirstResponder</div>
-    <p class="tag">Incident management, run from Slack</p>
-    {% if error %}<div class="flash error">{{ error }}</div>{% endif %}
-    {% if no_users %}
-    <div class="flash warn">No accounts yet. On the server, run:<br>
-      <code>python -m firstresponder user create admin --role admin</code></div>
-    {% endif %}
-    {% if config.web.sso %}
-    <a class="btn primary wide" href="/login/sso?next={{ next | urlencode }}">{{ config.web.sso.label }}</a>
-    {% if config.web.password_login %}<div class="or">or with a local account</div>{% endif %}
-    {% endif %}
-    {% if config.web.password_login %}
-    <form method="post" action="/login">
-      <input type="hidden" name="next" value="{{ next }}">
-      <div class="field"><label for="u">User name</label>
-        <input id="u" type="text" name="username" autocomplete="username" {{ '' if config.web.sso else 'autofocus' }} required></div>
-      <div class="field"><label for="p">Password</label>
-        <input id="p" type="password" name="password" autocomplete="current-password" required></div>
-      <button class="btn {{ '' if config.web.sso else 'primary' }}">Sign in</button>
-    </form>
-    {% endif %}
-  </div>
+  <section class="story">
+    <div class="brand"><span class="logo">{{ icon('zap') }}</span><span class="name">FirstResponder<span class="org">Incident response</span></span></div>
+    <div>
+      <h2>Coordinate every incident from declaration to retrospective.</h2>
+      <p>Your team declares and works incidents in Slack. This console gives responders, leads and leadership the full picture.</p>
+      <ul>
+        <li>{{ icon('tick') }} Live status, roles and follow-ups for every incident</li>
+        <li>{{ icon('tick') }} Automated escalation, paging and ticketing workflows</li>
+        <li>{{ icon('tick') }} Private incidents, single sign-on and a complete audit trail</li>
+      </ul>
+    </div>
+    <div class="fine">v{{ version }} · Self-hosted · Apache-2.0</div>
+  </section>
+  <section class="form">
+    <div>
+      <h1>Sign in</h1>
+      <p class="sub">Use your organization's account to continue.</p>
+      {% if error %}<div class="flash error">{{ error }}</div>{% endif %}
+      {% if no_users %}
+      <div class="flash warn">No accounts yet. On the server, run<br><code>python -m firstresponder user create admin --role admin</code></div>
+      {% endif %}
+      {% if config.web.sso %}
+      <a class="btn primary wide" href="/login/sso?next={{ next | urlencode }}">{{ config.web.sso.label }}</a>
+      {% if config.web.password_login %}<div class="or">or sign in with a local account</div>{% endif %}
+      {% endif %}
+      {% if config.web.password_login %}
+      <form method="post" action="/login">
+        <input type="hidden" name="next" value="{{ next }}">
+        <div class="field"><label for="u">User name</label>
+          <input id="u" type="text" name="username" autocomplete="username" {{ '' if config.web.sso else 'autofocus' }} required></div>
+        <div class="field"><label for="p">Password</label>
+          <input id="p" type="password" name="password" autocomplete="current-password" required></div>
+        <button class="btn wide {{ '' if config.web.sso else 'primary' }}">Sign in</button>
+      </form>
+      {% endif %}
+    </div>
+  </section>
 </div>
 </body>
 </html>

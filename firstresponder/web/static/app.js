@@ -60,3 +60,12 @@
     ta.selectionStart = ta.selectionEnd = s + 2;
   });
 })();
+
+// "/" focuses the incident search, like most consoles.
+document.addEventListener("keydown", function (e) {
+  if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey) return;
+  var t = e.target;
+  if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
+  var q = document.getElementById("global-q");
+  if (q) { e.preventDefault(); q.focus(); q.select(); }
+});

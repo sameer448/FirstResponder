@@ -1,9 +1,9 @@
 {% extends "base.html" %}
 {% from "macros.html" import person, task_box, icon with context %}
-{% block title %}Tasks{% endblock %}
-{% block crumbs %}Tasks{% endblock %}
+{% block title %}Follow-ups{% endblock %}
+{% block crumbs %}<span class="here">Follow-ups</span>{% endblock %}
 {% block body %}
-<div class="head"><div><h1>Tasks</h1><div class="sub">Follow-ups from every incident. Tick them off here or in Slack.</div></div>
+<div class="head"><div><h1>Follow-ups</h1><div class="sub">Follow-ups from every incident. Tick them off here or in Slack.</div></div>
   <div class="seg">
     {% for key, label in [('open', 'Open'), ('done', 'Done'), ('all', 'All')] %}
     <a href="?state={{ key }}" class="{{ 'on' if state == key }}">{{ label }}</a>{% endfor %}
@@ -27,6 +27,6 @@
     {% endfor %}
     </tbody>
   </table>
-  {% else %}<div class="empty">{{ icon('tick') }}<div>No tasks here.</div></div>{% endif %}
+  {% else %}<div class="empty"><strong>No follow-ups here</strong>Follow-ups are added from Slack, workflows or the incident page.</div>{% endif %}
 </div>
 {% endblock %}
