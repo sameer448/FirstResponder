@@ -98,6 +98,54 @@ class WebSettings:
 
 
 @dataclass(frozen=True)
+class RetroQuestion:
+    slug: str
+    prompt: str
+
+
+DEFAULT_RETRO_QUESTIONS = (
+    RetroQuestion("went_well", "What went well?"),
+    RetroQuestion("could_improve", "What could have gone better?"),
+    RetroQuestion("lucky", "Where did we get lucky?"),
+    RetroQuestion("changes", "What should we change? One idea per line."),
+)
+
+
+@dataclass(frozen=True)
+class RetroSettings:
+    """Retrospectives run in the incident channel after it is resolved."""
+
+    ask_on_resolve: bool = True               # post "Run a retrospective?" when an incident is resolved
+    required_for: tuple[str, ...] = ()        # severities that start one automatically, no question asked
+    questions: tuple[RetroQuestion, ...] = DEFAULT_RETRO_QUESTIONS
+    collect_hours: int = 48                   # input closes (and is summarized) after this long
+    remind_after_hours: int = 24              # nudge people who have not answered yet
+
+
+@dataclass(frozen=True)
+class AiSettings:
+    """Optional AI assistance. Off unless provider is set. The model only drafts:
+    people review everything before it is posted as final or turned into tasks."""
+
+    provider: str = "none"                    # none | anthropic | bedrock
+    model: str = "claude-opus-5-5"
+    api_key_env: str = "ANTHROPIC_API_KEY"    # anthropic provider
+    aws_region: str | None = None             # bedrock provider (uses the AWS credentials of the host)
+    send_private_incidents: bool = False
+    features: tuple[str, ...] = ("catch_up", "retro_summary")
+
+    @property
+    def enabled(self) -> bool:
+        return self.provider != "none"
+
+    def has(self, feature: str) -> bool:
+        return self.enabled and feature in self.features
+
+
+AI_FEATURES = ("catch_up", "retro_summary")
+
+
+@dataclass(frozen=True)
 class AuditSettings:
     file: str | None = None        # also append JSON lines here (relative to this config file), for a SIEM
     log_views: bool = True         # record who opened which incident
@@ -172,6 +220,8 @@ class Config:
     api: ApiSettings = field(default_factory=ApiSettings)
     web: WebSettings = field(default_factory=WebSettings)
     audit: AuditSettings = field(default_factory=AuditSettings)
+    retrospectives: RetroSettings = field(default_factory=RetroSettings)
+    ai: AiSettings = field(default_factory=AiSettings)
     alert_sources: tuple[AlertSource, ...] = ()
     update_overdue_minutes: int = 5  # incident.update_overdue fires this long after a missed update
     custom_fields: tuple = ()  # tuple[fields.FieldDef, ...]
@@ -220,7 +270,7 @@ _TOP_KEYS = {
     "slash_command", "identifier_prefix", "channel", "announce_channel", "severities", "statuses", "roles",
     "incident_types", "default_incident_type", "default_next_update_minutes", "reminder_minutes_before",
     "pin_kickoff_message", "zoom", "default_bookmarks", "webhooks", "api", "web", "custom_fields", "workflows_dir",
-    "audit", "alert_sources", "update_overdue_minutes",
+    "audit", "alert_sources", "update_overdue_minutes", "retrospectives", "ai",
 }
 _FIELD_KEYS = {"slug", "name", "type", "forms", "required", "options", "description", "show_when",
                "show_on_pinned_message"}
@@ -419,6 +469,64 @@ def _web(raw) -> WebSettings:
         sso=sso,
         password_login=password_login,
     )
+
+
+def _retros(raw, severities) -> RetroSettings:
+    raw = _mapping(raw, "retrospectives")
+    unknown = set(raw) - {"ask_on_resolve", "required_for", "questions", "collect_hours", "remind_after_hours"}
+    if unknown:
+        raise ConfigError(f"retrospectives: unknown keys {sorted(unknown)}")
+    required = tuple(slugify(str(s)) for s in _list(raw.get("required_for"), "retrospectives.required_for"))
+    bad = set(required) - {s.slug for s in severities}
+    if bad:
+        raise ConfigError(f"retrospectives.required_for: unknown severities {sorted(bad)}")
+    questions = DEFAULT_RETRO_QUESTIONS
+    if raw.get("questions") is not None:
+        out = []
+        for i, item in enumerate(_list(raw.get("questions"), "retrospectives.questions")):
+            if isinstance(item, str):
+                item = {"prompt": item}
+            item = _mapping(item, f"retrospectives.questions[{i}]")
+            prompt = str(item.get("prompt") or "").strip()
+            if not prompt or len(prompt) > 150:
+                raise ConfigError(f"retrospectives.questions[{i}] needs a prompt of 1-150 characters")
+            slug = re.sub(r"[^a-z0-9]+", "_", str(item.get("slug") or prompt).lower()).strip("_")[:40] or f"q{i + 1}"
+            out.append(RetroQuestion(slug, prompt))
+        if not 1 <= len(out) <= 8:
+            raise ConfigError("retrospectives.questions needs 1 to 8 questions")
+        if len({q.slug for q in out}) != len(out):
+            raise ConfigError("retrospectives.questions has two questions with the same slug")
+        questions = tuple(out)
+    collect = _int(raw.get("collect_hours"), "retrospectives.collect_hours", 48, 1)
+    remind = _int(raw.get("remind_after_hours"), "retrospectives.remind_after_hours", 24, 1)
+    return RetroSettings(ask_on_resolve=bool(raw.get("ask_on_resolve", True)), required_for=required,
+                         questions=questions, collect_hours=collect, remind_after_hours=min(remind, collect))
+
+
+def _ai(raw) -> AiSettings:
+    raw = _mapping(raw, "ai")
+    unknown = set(raw) - {"provider", "model", "api_key_env", "aws_region", "send_private_incidents", "features"}
+    if unknown:
+        raise ConfigError(f"ai: unknown keys {sorted(unknown)}")
+    provider = str(raw.get("provider") or "none")
+    if provider not in ("none", "anthropic", "bedrock"):
+        raise ConfigError("ai.provider must be none, anthropic or bedrock")
+    model = str(raw.get("model") or "claude-opus-5-5").strip()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9.:_-]{2,80}", model):
+        raise ConfigError("ai.model must be a model ID such as claude-opus-5-5")
+    key_env = str(raw.get("api_key_env") or "ANTHROPIC_API_KEY")
+    if not _ENV_NAME.match(key_env):
+        raise ConfigError("ai.api_key_env must name an environment variable")
+    region = str(raw.get("aws_region") or "").strip() or None
+    if provider == "bedrock" and not region:
+        raise ConfigError("ai.aws_region is required for the bedrock provider, e.g. us-east-1")
+    features = tuple(str(f) for f in _list(raw.get("features"), "ai.features")) if raw.get("features") is not None \
+        else ("catch_up", "retro_summary")
+    bad = [f for f in features if f not in AI_FEATURES]
+    if bad:
+        raise ConfigError(f"ai.features: unknown {bad}; available: {list(AI_FEATURES)}")
+    return AiSettings(provider=provider, model=model, api_key_env=key_env, aws_region=region,
+                      send_private_incidents=bool(raw.get("send_private_incidents", False)), features=features)
 
 
 def _audit(raw) -> AuditSettings:
@@ -666,6 +774,8 @@ def parse_config(data) -> Config:
         api=_api(data.get("api")),
         web=_web(data.get("web")),
         audit=_audit(data.get("audit")),
+        retrospectives=_retros(data.get("retrospectives"), severities),
+        ai=_ai(data.get("ai")),
         alert_sources=_alert_sources(data.get("alert_sources"), types, severities),
         update_overdue_minutes=_int(data.get("update_overdue_minutes"), "update_overdue_minutes", 5, 0),
         custom_fields=_custom_fields(data.get("custom_fields"), types, severities),

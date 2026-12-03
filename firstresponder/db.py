@@ -220,6 +220,42 @@ class Alert(Base):
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
+class Retro(Base):
+    """A retrospective for one incident: collecting input, under review, complete or skipped."""
+
+    __tablename__ = "retros"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    incident_id: Mapped[int] = mapped_column(ForeignKey("incidents.id"), unique=True)
+    status: Mapped[str] = mapped_column(String(16))  # offered | collecting | review | complete | skipped
+    facilitator: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    started_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reminded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    skipped_reason: Mapped[str] = mapped_column(Text, default="")
+    card_ts: Mapped[str | None] = mapped_column(String(32), nullable=True)   # the retro message in the channel
+    summary: Mapped[dict] = mapped_column(JSON, default=dict)                # themes, proposed follow-ups, ai flag
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class RetroResponse(Base):
+    __tablename__ = "retro_responses"
+
+    retro_id: Mapped[int] = mapped_column(ForeignKey("retros.id"), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    answers: Mapped[dict] = mapped_column(JSON, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+def _fix_retro(r):
+    if r is not None:
+        for attr in ("started_at", "due_at", "reminded_at", "closed_at", "created_at"):
+            setattr(r, attr, _utc(getattr(r, attr)))
+    return r
+
+
 def _fix_task(task: Task | None) -> Task | None:
     if task is not None:
         for attr in ("created_at", "due_at", "done_at"):
@@ -670,3 +706,53 @@ class Repository:
         if row is not None:
             row.started_at, row.finished_at = _utc(row.started_at), _utc(row.finished_at)
         return row
+
+    # ---- retrospectives ------------------------------------------------------------------------
+
+    def retro_for(self, incident_id: int) -> Retro | None:
+        with self._session() as s:
+            return _fix_retro(s.scalars(select(Retro).where(Retro.incident_id == incident_id)).first())
+
+    def retro(self, retro_id: int) -> Retro | None:
+        with self._session() as s:
+            return _fix_retro(s.get(Retro, retro_id))
+
+    def add_retro(self, **fields) -> Retro:
+        with self._session.begin() as s:
+            r = Retro(**fields)
+            s.add(r)
+            s.flush()
+            s.refresh(r)
+        return _fix_retro(r)
+
+    def update_retro(self, retro_id: int, **fields) -> Retro:
+        with self._session.begin() as s:
+            r = s.get(Retro, retro_id)
+            for key, value in fields.items():
+                setattr(r, key, value)
+            s.flush()
+            s.refresh(r)
+        return _fix_retro(r)
+
+    def retros(self, *, statuses: tuple[str, ...] | None = None) -> list[Retro]:
+        query = select(Retro).order_by(Retro.id)
+        if statuses:
+            query = query.where(Retro.status.in_(statuses))
+        with self._session() as s:
+            return [_fix_retro(r) for r in s.scalars(query).all()]
+
+    def save_retro_response(self, retro_id: int, user_id: str, answers: dict, at: datetime) -> None:
+        with self._session.begin() as s:
+            row = s.get(RetroResponse, (retro_id, user_id))
+            if row is None:
+                s.add(RetroResponse(retro_id=retro_id, user_id=user_id, answers=answers, updated_at=at))
+            else:
+                row.answers, row.updated_at = answers, at
+
+    def retro_responses(self, retro_id: int) -> list[RetroResponse]:
+        with self._session() as s:
+            rows = list(s.scalars(select(RetroResponse).where(RetroResponse.retro_id == retro_id)
+                                  .order_by(RetroResponse.updated_at)).all())
+        for r in rows:
+            r.updated_at = _utc(r.updated_at)
+        return rows

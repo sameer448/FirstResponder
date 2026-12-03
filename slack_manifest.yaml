@@ -11,7 +11,7 @@ features:
   slash_commands:
     - command: /ir
       description: Declare or manage an incident
-      usage_hint: "[type] | update | roles | task <text> | tasks | note <text> | timeline | resolve | help"
+      usage_hint: "[type] | update | roles | task <text> | tasks | note <text> | timeline | resolve | retro | summary | help"
       should_escape: true
 oauth_config:
   # For Sign in with Slack (optional), also add under OAuth & Permissions:

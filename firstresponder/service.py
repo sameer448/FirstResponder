@@ -59,6 +59,8 @@ class IncidentService:
         self.zoom = zoom
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.events = events
+        self.retros = None      # retros.RetroFlow, set at start-up
+        self.assistant = None   # ai.Assistant, set at start-up
 
     def _publish(self, event_type: str, inc: Incident, actor: str | None, data: dict | None = None) -> None:
         if self.events is None:
@@ -225,7 +227,7 @@ class IncidentService:
             details=self._details(inc), severity_emoji=self.config.severity_emoji(inc.severity_slug),
             status_emoji=self.config.status_emoji(inc.status_slug), created_at=inc.created_at,
             tasks=self.repo.task_counts(inc.id), update_count=inc.update_count or 0, web_url=self.web_url(inc),
-            private=bool(inc.is_private),
+            private=bool(inc.is_private), catch_up=self.config.ai.has("catch_up"),
         )
 
     def web_url(self, inc: Incident) -> str | None:
@@ -493,6 +495,11 @@ class IncidentService:
                                                     "duration_seconds": int(took.total_seconds())})
         if not inc.is_private:
             self._announce(messages.announce_resolved_text(self.identifier(inc), took))
+        if self.retros is not None:
+            try:
+                self.retros.offer(inc)
+            except Exception:
+                log.exception("%s: could not offer a retrospective", self.identifier(inc))
         return inc
 
     def mark_update_overdue(self, incident_id: int) -> None:

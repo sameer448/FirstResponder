@@ -13,8 +13,10 @@ from .config import Config
 from .service import IncidentError, IncidentService
 
 log = logging.getLogger(__name__)
+RETRO_SKIP_VIEW, RETRO_ANSWER_VIEW, RETRO_FOLLOW_UPS_VIEW = (
+    "fr_retro_skip_view", "fr_retro_answer_view", "fr_retro_followups_view")
 
-IN_CHANNEL = {"update", "lead", "roles", "note", "timeline", "resolve", "run", "task", "tasks"}
+IN_CHANNEL = {"update", "lead", "roles", "note", "timeline", "resolve", "run", "task", "tasks", "retro", "summary"}
 SUBCOMMANDS = IN_CHANNEL | {"new", "declare", "help"}
 _MENTION = re.compile(r"<@([UW][A-Z0-9]+)(?:\|[^>]*)?>")
 
@@ -59,6 +61,14 @@ def handle_command(payload: dict, *, client, respond: Callable[[str], None], ser
             respond("Added to the timeline.")
         elif sub == "run":
             respond(_run_workflow(engine, inc, rest, user, cmd))
+        elif sub == "summary":
+            respond(catch_up(service, inc))
+        elif sub == "retro":
+            view = retro_command(service, inc, user)
+            if isinstance(view, dict):
+                client.views_open(trigger_id=payload["trigger_id"], view=view)
+            else:
+                respond(view)
         elif sub == "tasks":
             client.views_open(trigger_id=payload["trigger_id"], view=_form_for("tasks", inc, service, config, now))
         elif sub == "task":
@@ -150,7 +160,73 @@ BUTTONS = {
     messages.BTN_UPDATE: "update", messages.BTN_ROLES: "roles", messages.BTN_NOTE: "note",
     messages.BTN_TIMELINE: "timeline", messages.BTN_RESOLVE: "resolve", messages.BTN_TASKS: "tasks",
 }
-OVERFLOW = {"timeline": "timeline", "tasks": "tasks"}
+OVERFLOW = {"timeline": "timeline", "tasks": "tasks", "catchup": "catchup"}
+
+
+def catch_up(service: IncidentService, inc) -> str:
+    """An AI catch-up for the person who asked (ephemeral)."""
+    from .ai import AiError
+    from .events import incident_dict
+
+    if service.assistant is None:
+        return "AI assistance is not set up."
+    try:
+        text = service.assistant.catch_up(inc, incident_dict(inc, service.config, service.repo.roles(inc.id)),
+                                          service.repo.events(inc.id))
+    except AiError as exc:
+        return str(exc)
+    return (f":sparkles: *Catch-up on {service.identifier(inc)}*\n{messages.escape(text)}\n"
+            "_Drafted by AI from the timeline; check the timeline before acting on it._")
+
+
+def retro_command(service: IncidentService, inc, user: str):
+    """`/ir retro`: start the retrospective, or open your answers; returns a view or a message."""
+    flow = service.retros
+    if flow is None:
+        return "Retrospectives are not set up."
+    retro = service.repo.retro_for(inc.id)
+    if inc.is_open:
+        return "Resolve the incident first; the retrospective starts after that."
+    if retro is None or retro.status == "offered":
+        flow.start(inc.id, user)
+        return "Retrospective started. Add your answers with the button on the card."
+    if retro.status == "collecting":
+        return flow.answer_form(retro.id, user)
+    return f"The retrospective for {service.identifier(inc)} is {retro.status}."
+
+
+def handle_retro_action(action_id: str, value: str, *, user_id: str, channel_id: str, trigger_id: str, client,
+                        service: IncidentService) -> None:
+    """Buttons on the retrospective messages."""
+    from . import retros as r
+
+    flow = service.retros
+
+    def tell(text: str) -> None:
+        client.chat_postEphemeral(channel=channel_id, user=user_id, text=text)
+
+    try:
+        ref = int(value)
+    except ValueError:
+        return
+    try:
+        if action_id == r.START:
+            flow.start(ref, user_id)
+        elif action_id == r.SKIP:
+            client.views_open(trigger_id=trigger_id, view=r._modal(
+                r.SKIP_VIEW, "No retrospective", "Save",
+                [r._input("reason", "Why is no retrospective needed?", optional=False, max_length=300,
+                          hint="Kept on the timeline, e.g. duplicate of IR-11, or a known false positive.")], ref))
+        elif action_id == r.ANSWER:
+            client.views_open(trigger_id=trigger_id, view=flow.answer_form(ref, user_id))
+        elif action_id == r.FINISH:
+            flow.finish(ref, user_id)
+        elif action_id == r.FOLLOW_UPS:
+            client.views_open(trigger_id=trigger_id, view=flow.follow_ups_form(ref, user_id))
+        elif action_id == r.CLOSE:
+            flow.complete(ref, user_id, [])
+    except IncidentError as exc:
+        tell(str(exc))
 
 
 def handle_button(action_id: str, value: str, *, user_id: str, channel_id: str, trigger_id: str, client,
@@ -179,6 +255,9 @@ def handle_button(action_id: str, value: str, *, user_id: str, channel_id: str, 
         return
     if kind == "timeline":
         tell(service.timeline(inc.id))
+        return
+    if kind == "catchup":
+        tell(catch_up(service, inc))
         return
     if not inc.is_open and kind not in ("note", "tasks"):
         tell(f"{service.identifier(inc)} is already resolved.")
@@ -230,6 +309,28 @@ def handle_submission(callback_id: str, view: dict, user_id: str, *, service: In
             if form.title:
                 service.add_task(form.incident_id, form.title, user_id, assignee=form.assignee,
                                  due_at=_due(form.due, config))
+        elif callback_id in (RETRO_SKIP_VIEW, RETRO_ANSWER_VIEW, RETRO_FOLLOW_UPS_VIEW):
+            from . import retros as r
+
+            ref = int(view["private_metadata"])
+            if callback_id == RETRO_SKIP_VIEW:
+                reason = r._text(values, "reason").strip()
+                if not reason:
+                    ack(response_action="errors", errors={"reason": "Say briefly why."})
+                    return
+                ack()
+                service.retros.skip(ref, user_id, reason)
+            elif callback_id == RETRO_ANSWER_VIEW:
+                if not any(r._text(values, f"q_{q.slug}").strip() for q in config.retrospectives.questions):
+                    first = f"q_{config.retrospectives.questions[0].slug}"
+                    ack(response_action="errors", errors={first: "Answer at least one question."})
+                    return
+                ack()
+                service.retros.answer(ref, user_id, values)
+            else:
+                ack()
+                titles = r._text(values, "follow_ups").splitlines()
+                service.retros.complete(ref, user_id, titles)
         elif callback_id == forms.NOTE:
             text, errors = forms.parse_note(values)
             if errors:

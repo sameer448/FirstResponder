@@ -10,7 +10,7 @@
 {% set done = tasks | selectattr('is_done') | list | length %}
 {% set kind_icons = {'declared': 'alert', 'update': 'update', 'lead': 'lead', 'roles': 'roles', 'note': 'note',
                      'field': 'pencil', 'task': 'tasks', 'task_done': 'tick', 'resolved': 'flag', 'error': 'error',
-                     'overdue': 'hourglass', 'alert': 'bell'} %}
+                     'overdue': 'hourglass', 'alert': 'bell', 'retro': 'doc'} %}
 <section class="inc-band">
   <div class="top">
     <div>
@@ -135,6 +135,21 @@
     </div>
 
   {% elif tab == 'retro' %}
+    {% if retro_row %}
+    <div class="card flush">
+      <div class="card-head"><h2>Retrospective</h2>
+        <span class="pill {{ 'ok' if retro_row.status == 'complete' else ('warn' if retro_row.status in ('collecting', 'review', 'offered') else '') }}">{{ {'offered': 'Not started', 'collecting': 'Collecting input', 'review': 'In review', 'complete': 'Complete', 'skipped': 'Not held'}[retro_row.status] }}</span></div>
+      <div class="props"><div class="grp">
+        <div class="p"><span>Facilitator</span><span>{{ person(retro_row.facilitator) }}</span></div>
+        {% if retro_row.due_at %}<div class="p"><span>Input closes</span><span>{{ retro_row.due_at | local }}</span></div>{% endif %}
+        <div class="p"><span>Responses</span><span>{{ retro_responses | length }}</span></div>
+        {% if retro_row.status == 'skipped' %}<div class="p"><span>Reason</span><span>{{ retro_row.skipped_reason }}</span></div>{% endif %}
+        {% if retro_row.summary and retro_row.summary.get('ai') %}<div class="p"><span>Summary</span><span>Drafted by AI, reviewed in Slack</span></div>{% endif %}
+      </div></div>
+    </div>
+    {% elif not inc.is_open %}
+    <div class="card"><p class="muted">No retrospective yet. Start one in the incident channel with <code>{{ config.slash_command }} retro</code>.</p></div>
+    {% endif %}
     <div class="card">
       <h2>Retrospective draft <span class="actions"><button class="btn small" data-copy="retro-md">Copy</button>
         <a class="btn small" href="/incidents/{{ inc.id }}/retro.md">{{ icon('download', 'sm') }} Download .md</a></span></h2>

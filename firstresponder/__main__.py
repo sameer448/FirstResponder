@@ -238,6 +238,14 @@ def cmd_run(_args) -> None:
                               events=bus)
     engine = WorkflowEngine(workflows=workflows, service=service)
     bus.subscribe(engine.on_event)
+    from .ai import Assistant
+    from .retros import RetroFlow
+
+    service.retros = RetroFlow(service)
+    service.assistant = Assistant(lambda: service.config.ai, env=os.environ, people=service.retros.name)
+    service.retros.assistant = service.assistant
+    if config.ai.enabled:
+        log.info("AI assistance: %s %s (%s)", config.ai.provider, config.ai.model, ", ".join(config.ai.features))
     from .audit import Audit
     from .scheduler import Scheduler
 

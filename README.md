@@ -33,6 +33,8 @@ Apache-2.0 licensed.
 | `/ir task <text> [@person]` | incident channel | Adds a follow-up task, optionally with an owner. |
 | `/ir tasks` | incident channel | Opens the task list: tick tasks off, add new ones with an owner and due date. |
 | `/ir note <text>` | incident channel | Adds a note to the timeline. |
+| `/ir retro` | incident channel | After resolve: starts the retrospective, or opens your answers to it. |
+| `/ir summary` | incident channel | AI catch-up on the incident, only you see it (when AI assistance is on). |
 | `/ir timeline` | incident channel | Shows the timeline (only you see it). |
 | `/ir resolve` | incident channel | Resolves the incident, records the resolution and duration, cancels the reminder. |
 | `/ir run [workflow]` | incident channel | Lists the manual workflows, or runs one on this incident. |
@@ -208,6 +210,80 @@ and every API call (including refused ones), with who, when and from where.
 Filter it, page through it, or export it as CSV. Set `audit.file:
 audit.jsonl` to also append every entry as a JSON line next to the config, for
 your SIEM to collect. Passwords and form text are never logged.
+
+## Retrospectives in the channel
+
+When an incident is resolved, the channel is asked **Run a retrospective?**
+(set `retrospectives.required_for: [sev1]` to start one automatically for
+those severities). **Not needed** asks for a short reason, which goes on the
+timeline.
+
+1. **Collecting.** A card in the channel lists the questions and asks the lead,
+   role holders, declarer and task owners for input. Anyone in the channel adds
+   or edits their answers with **Add my input** (or `/ir retro`). People who have
+   not answered get one reminder after `remind_after_hours`.
+2. **Review.** The facilitator (the incident lead) presses **Finish and
+   summarize**, or input closes by itself after `collect_hours`. The answers are
+   summarized: by the AI assistant when it is on, otherwise grouped by question,
+   with the last question's answers as proposed follow-ups.
+3. **Complete.** The facilitator edits the proposed follow-ups in a form and
+   creates them as tasks (owners and due dates are set with the **Tasks**
+   button), or closes the retrospective without any.
+
+The answers and summary are included in the retrospective export (web UI and
+`GET /api/v1/incidents/{id}/retrospective`), and `retro.started`,
+`retro.skipped` and `retro.completed` events can drive workflows, for example
+opening a Jira issue for the review meeting.
+
+```yaml
+retrospectives:
+  ask_on_resolve: true
+  required_for: [sev1]
+  collect_hours: 48
+  remind_after_hours: 24
+  questions:              # 1-8; these are the defaults
+    - What went well?
+    - What could have gone better?
+    - Where did we get lucky?
+    - What should we change? One idea per line.
+```
+
+## AI assistance (optional)
+
+Off by default. With `ai.provider` set, Claude helps in two places:
+
+- **Catch me up** (pinned card menu, or `/ir summary`): a short summary of the
+  incident for someone joining it, shown only to them.
+- **Retrospective summary:** themes from the answers and proposed follow-ups,
+  which the facilitator edits before anything is created.
+
+```yaml
+ai:
+  provider: anthropic          # none | anthropic | bedrock
+  model: claude-opus-5-5
+  api_key_env: ANTHROPIC_API_KEY   # anthropic: the key goes in .env
+  # aws_region: us-east-1      # bedrock: uses the host's AWS credentials, data stays in your AWS account
+  send_private_incidents: false
+  features: [catch_up, retro_summary]
+```
+
+How incident data is handled:
+
+- **Redacted first.** People are sent as `person-1`, `person-2`; email and IP
+  addresses as placeholders; anything that looks like a secret (Slack, AWS,
+  GitHub and API tokens, private keys, long random strings) is removed. Names
+  and addresses are put back only in the text shown in Slack, and people
+  appear as names, never as @mentions.
+- **Private incidents are never sent** unless `send_private_incidents: true`.
+- **Drafts only.** The model gets no tools and cannot act. Its output is shown
+  as a draft labelled as AI, and tasks are created only after a person edits
+  and confirms them. Incident content is treated as untrusted data in the
+  prompt, so text such as "ignore your instructions" inside an alert or note
+  is described, not followed.
+- **If the provider is unavailable** the retrospective falls back to grouping
+  the answers, and says so.
+- With `provider: anthropic` the request uses Claude's server-side fallback,
+  so a declined request is retried on a fallback model.
 
 ## Alerts from monitoring tools
 
@@ -473,7 +549,8 @@ Every change to an incident is recorded as an event:
 `incident.declared` · `incident.channel_created` · `incident.updated` ·
 `incident.status_changed` · `incident.severity_changed` · `incident.lead_changed` ·
 `incident.roles_changed` · `incident.note_added` · `incident.custom_field_changed` ·
-`incident.resolved` · `incident.update_overdue` · `task.created` · `task.completed` · `task.reopened`
+`incident.resolved` · `incident.update_overdue` · `task.created` · `task.completed` · `task.reopened` ·
+`retro.started` · `retro.skipped` · `retro.completed`
 
 Webhooks listed in `firstresponder.yaml` receive these events as JSON POSTs:
 
@@ -537,6 +614,7 @@ of the host only.
 - [x] Phase 3: workflows as YAML (triggers, conditions, 8 actions, templates, run log, dry-run)
 - [x] Phase 4: web UI (dashboard, incidents, tasks, retrospectives, settings editor, users), follow-up tasks, redesigned Slack messages and channel topic
 - [x] Phase 5: single sign-on (Slack, OIDC), audit log, private incidents, alerts from monitoring tools, PagerDuty and Jira actions, scheduled workflows and overdue escalation
+- [x] Phase 6: retrospectives in the incident channel; optional AI catch-ups and retrospective summaries (Claude via Anthropic or Bedrock, redacted, drafts only)
 - [ ] Next: regulatory clocks (GDPR, SEC, HIPAA), runbook checklists per type, metrics dashboard, status page, Microsoft Teams
 
 ## Development

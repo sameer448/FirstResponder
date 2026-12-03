@@ -128,6 +128,21 @@ audit:
   # file: audit.jsonl
   log_views: true
 
+# Retrospectives run in the incident channel after it is resolved (see README).
+retrospectives:
+  ask_on_resolve: true
+  required_for: [sev1]      # these severities start one automatically
+  collect_hours: 48
+  remind_after_hours: 24
+
+# Optional AI assistance: catch-ups and retrospective summaries (see README for what is sent).
+ai:
+  provider: none            # none | anthropic | bedrock
+  model: claude-opus-5-5
+  api_key_env: ANTHROPIC_API_KEY
+  # aws_region: us-east-1   # for bedrock
+  send_private_incidents: false
+
 # An update this many minutes late fires incident.update_overdue and a note in the channel.
 update_overdue_minutes: 5
 

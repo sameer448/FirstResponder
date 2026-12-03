@@ -9,7 +9,8 @@ from datetime import datetime, timezone
 from slack_bolt import App
 
 from . import forms
-from .commands import handle_button, handle_command, handle_form_change, handle_submission
+from . import retros
+from .commands import handle_button, handle_command, handle_form_change, handle_retro_action, handle_submission
 from .config import Config
 from .service import IncidentService
 
@@ -58,7 +59,18 @@ def build_app(*, bolt: App, config: Config, service: IncidentService, engine=Non
             except Exception:
                 log.exception("Could not re-render the form")
 
-    for callback_id in (forms.DECLARE, forms.UPDATE, forms.RESOLVE, forms.ROLES, forms.NOTE, forms.TASKS):
+    @bolt.action(re.compile(r"^fr_retro_"))
+    def on_retro_button(ack, body, action, client):
+        ack()
+        try:
+            handle_retro_action(action["action_id"], action.get("value", ""), user_id=body["user"]["id"],
+                                channel_id=body["channel"]["id"], trigger_id=body["trigger_id"], client=client,
+                                service=service)
+        except Exception:
+            log.exception("Retrospective button %s failed", action.get("action_id"))
+
+    for callback_id in (forms.DECLARE, forms.UPDATE, forms.RESOLVE, forms.ROLES, forms.NOTE, forms.TASKS,
+                        retros.SKIP_VIEW, retros.ANSWER_VIEW, retros.FOLLOW_UPS_VIEW):
         @bolt.view(callback_id)
         def on_submit(ack, body, view, client):
             user_id = body["user"]["id"]
