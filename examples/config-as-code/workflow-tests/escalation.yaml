@@ -7,7 +7,7 @@ scenarios:
     event: incident.declared
     incident: {type: security, severity: sev1, custom_fields: {affected_systems: [Email]}}
     expect:
-      runs: [sev1-security-escalation]          # exactly these, nothing else
+      runs: [sev1-security-escalation, request-materiality]   # exactly these, nothing else
       steps:
         sev1-security-escalation:
           actions: [slack.invite, slack.post_message, slack.dm]

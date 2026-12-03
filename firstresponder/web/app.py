@@ -587,6 +587,17 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
         ctx = dict(inc=inc, tab=tab, roles=[(r.name, roles.get(r.slug)) for r in cfg().roles],
                    fields=field_rows(inc), tasks=repo.tasks(inc.id), timeline=timeline, days=days,
                    runs=repo.runs(incident_id=inc.id, limit=50), itype=cfg().incident_type(inc.type_slug))
+        if tab == "forms":
+            from ..fields import plain
+
+            by_slug = {f.slug: f for f in cfg().custom_fields}
+            titles = {f.id: f.title for f in cfg().forms}
+            ctx["forms_applicable"] = [f for f in cfg().forms if f.applies(inc)]
+            ctx["form_requests"] = [(r, titles.get(r.form_id, r.form_id)) for r in repo.form_requests(inc.id)]
+            ctx["form_submissions"] = [
+                (s, titles.get(s.form_id, s.form_id),
+                 [(by_slug[k].name if k in by_slug else k, plain(v)) for k, v in (s.answers or {}).items()])
+                for s in reversed(repo.form_submissions(inc.id))]
         if tab == "retro":
             ctx["retro"] = build_retro(inc)
             ctx["retro_row"] = repo.retro_for(inc.id)

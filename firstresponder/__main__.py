@@ -285,7 +285,10 @@ def cmd_run(_args) -> None:
     from .ai import Assistant
     from .retros import RetroFlow
 
+    from .customforms import FormsFlow
+
     service.retros = RetroFlow(service)
+    service.forms = FormsFlow(service)
     service.assistant = Assistant(lambda: service.config.ai, env=os.environ, people=service.retros.name)
     service.retros.assistant = service.assistant
     if config.ai.enabled:

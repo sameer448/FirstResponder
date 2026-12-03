@@ -49,6 +49,7 @@ from markupsafe import Markup
 from . import events as ev
 from . import fields, messages
 from .config import Config, ConfigError
+from .naming import slugify
 
 log = logging.getLogger(__name__)
 
@@ -395,6 +396,21 @@ def _jira(engine, ctx, params, incident_id):
     return f"created {key}"
 
 
+def _request_form(engine, ctx, params, incident_id):
+    from datetime import timedelta
+
+    forms = getattr(engine.service, "forms", None)
+    if forms is None:
+        raise StepError("forms are not set up")
+    assignee = str(render(PLAIN_TEMPLATES, params.get("assignee") or "", ctx)).strip() or None
+    if assignee and not (assignee == "lead" or assignee.startswith("role:") or _SLACK_USER.match(assignee)):
+        raise StepError(f"{assignee!r} is not a Slack user ID, lead or role:<slug>")
+    due = engine.service.clock() + timedelta(hours=params["due_in_hours"]) if params.get("due_in_hours") else None
+    req = forms.request(params["form"], incident_id, requested_by=engine.actor, assignee=assignee, due_at=due,
+                        note=str(render(PLAIN_TEMPLATES, params.get("note") or "", ctx)))
+    return f"requested {params['form']} (request {req.id})"
+
+
 def _http(engine, ctx, params, incident_id):
     url = render(PLAIN_TEMPLATES, params["url"], ctx)
     if not (str(url).startswith("https://") or _LOCAL_HTTP.match(str(url))):
@@ -426,6 +442,7 @@ ACTIONS: dict[str, Action] = {
     "incident.set_field": Action(("field", "value"), (), _set_field),
     "incident.assign_role": Action(("role", "user"), (), _assign_role),
     "incident.add_task": Action(("title",), ("assignee", "due_in_hours"), _add_task),
+    "incident.request_form": Action(("form",), ("assignee", "due_in_hours", "note"), _request_form),
     "pagerduty.event": Action(("routing_key_env",), ("summary", "severity", "event_action", "dedup_key", "source"),
                               _pagerduty),
     "jira.create_issue": Action(("base_url", "project", "summary", "email_env", "token_env"),
@@ -514,6 +531,15 @@ def _validate_step(raw, where: str, config: Config) -> Step:
     for key in ("users", "groups"):
         if key in raw and not isinstance(raw[key], list):
             raise WorkflowError(f"{where}.{key} must be a list")
+    if action == "incident.request_form":
+        if config.form(str(raw["form"])) is None:
+            raise WorkflowError(f"{where}: there is no form {raw['form']!r} (define it under forms:)")
+        who = str(raw.get("assignee") or "")
+        if who.startswith("role:") and who[5:] not in {r.slug for r in config.roles}:
+            raise WorkflowError(f"{where}.assignee: unknown role {who[5:]!r}")
+        hours = raw.get("due_in_hours")
+        if hours is not None and (isinstance(hours, bool) or not isinstance(hours, (int, float)) or not 0 < hours <= 24 * 365):
+            raise WorkflowError(f"{where}.due_in_hours must be a number of hours greater than 0")
     if action == "pagerduty.event":
         if not _ENV_NAME.match(str(raw["routing_key_env"])):
             raise WorkflowError(f"{where}.routing_key_env must name an environment variable")
@@ -575,9 +601,12 @@ def _validate_rule(raw, where: str, config: Config) -> Rule:
              "incident.severity": {s.slug for s in config.severities},
              "incident.status": {s.slug for s in config.statuses} | {"resolved"}}
     if path in known and op in ("is", "is_not"):
-        bad = [v for v in (value if isinstance(value, list) else [value]) if v not in known[path]]
+        # written as in the settings (data_breach) or as the slug (data-breach)
+        values = [slugify(str(v)) for v in (value if isinstance(value, list) else [value])]
+        bad = [v for v in values if v not in known[path]]
         if bad:
             raise WorkflowError(f"{where}: {bad} are not valid for {path}; use slugs from firstresponder.yaml")
+        value = values if isinstance(value, list) else values[0]
     if path.startswith("incident.custom_fields."):
         slug = path.split(".", 2)[2]
         f = config.custom_field(slug)

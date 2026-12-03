@@ -1,0 +1,16 @@
+# When a security or data breach incident becomes SEV1, ask the Communications
+# Lead (or whoever holds that role) to record the materiality decision within 24 hours.
+id: request-materiality
+name: Ask for the materiality decision on SEV1s
+triggers: [incident.declared, incident.severity_changed]
+once_per_incident: true
+when:
+  rules:
+    - {field: incident.type, is: [security, data_breach]}
+    - {field: incident.severity, is: sev1}
+steps:
+  - action: incident.request_form
+    form: materiality
+    assignee: role:comms              # or lead, or a Slack user ID
+    due_in_hours: 24
+    note: "SEC Form 8-K Item 1.05 gives four business days from this decision for {{ incident.identifier }}."

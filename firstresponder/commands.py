@@ -15,8 +15,10 @@ from .service import IncidentError, IncidentService
 log = logging.getLogger(__name__)
 RETRO_SKIP_VIEW, RETRO_ANSWER_VIEW, RETRO_FOLLOW_UPS_VIEW = (
     "fr_retro_skip_view", "fr_retro_answer_view", "fr_retro_followups_view")
+FORM_VIEW = "fr_form_view"
 
-IN_CHANNEL = {"update", "lead", "roles", "note", "timeline", "resolve", "run", "task", "tasks", "retro", "summary"}
+IN_CHANNEL = {"update", "lead", "roles", "note", "timeline", "resolve", "run", "task", "tasks", "retro", "summary",
+              "form"}
 SUBCOMMANDS = IN_CHANNEL | {"new", "declare", "help"}
 _MENTION = re.compile(r"<@([UW][A-Z0-9]+)(?:\|[^>]*)?>")
 
@@ -61,6 +63,15 @@ def handle_command(payload: dict, *, client, respond: Callable[[str], None], ser
             respond("Added to the timeline.")
         elif sub == "run":
             respond(_run_workflow(engine, inc, rest, user, cmd))
+        elif sub == "form":
+            if service.forms is None:
+                respond("Forms are not set up.")
+            elif rest:
+                client.views_open(trigger_id=payload["trigger_id"],
+                                  view=service.forms.build_view(rest.split()[0], inc.id))
+            else:
+                text, blocks = service.forms.menu(inc.id)
+                client.chat_postEphemeral(channel=channel, user=user, text=text, blocks=blocks or None)
         elif sub == "summary":
             respond(catch_up(service, inc))
         elif sub == "retro":
@@ -122,6 +133,11 @@ def handle_form_change(view: dict, *, client, service: IncidentService, config: 
     values = view.get("state", {}).get("values", {})
     callback = view.get("callback_id")
     defs = config.custom_fields
+    if callback == FORM_VIEW:
+        new = service.forms.redraw(view) if service.forms else None
+        if new is not None:
+            client.views_update(view_id=view["id"], hash=view.get("hash"), view=new)
+        return
     if callback == forms.DECLARE:
         new = forms.build_declare(config, type_slug=forms.selected(values, forms.B_TYPE),
                                   severity_slug=forms.selected(values, forms.B_SEVERITY),
@@ -160,7 +176,21 @@ BUTTONS = {
     messages.BTN_UPDATE: "update", messages.BTN_ROLES: "roles", messages.BTN_NOTE: "note",
     messages.BTN_TIMELINE: "timeline", messages.BTN_RESOLVE: "resolve", messages.BTN_TASKS: "tasks",
 }
-OVERFLOW = {"timeline": "timeline", "tasks": "tasks", "catchup": "catchup"}
+OVERFLOW = {"timeline": "timeline", "tasks": "tasks", "catchup": "catchup", "forms": "forms"}
+
+
+def handle_form_action(value: str, *, user_id: str, channel_id: str, trigger_id: str, client,
+                       service: IncidentService) -> None:
+    """The "Fill in" buttons on form requests and the forms menu."""
+    from .customforms import parse_open_value
+
+    try:
+        inc_id, form_id, request_id = parse_open_value(value)
+        client.views_open(trigger_id=trigger_id, view=service.forms.build_view(form_id, inc_id, request_id))
+    except ValueError:
+        return
+    except IncidentError as exc:
+        client.chat_postEphemeral(channel=channel_id, user=user_id, text=str(exc))
 
 
 def catch_up(service: IncidentService, inc) -> str:
@@ -259,6 +289,10 @@ def handle_button(action_id: str, value: str, *, user_id: str, channel_id: str, 
     if kind == "catchup":
         tell(catch_up(service, inc))
         return
+    if kind == "forms":
+        text, blocks = service.forms.menu(inc.id)
+        client.chat_postEphemeral(channel=channel_id, user=user_id, text=text, blocks=blocks or None)
+        return
     if not inc.is_open and kind not in ("note", "tasks"):
         tell(f"{service.identifier(inc)} is already resolved.")
         return
@@ -309,6 +343,13 @@ def handle_submission(callback_id: str, view: dict, user_id: str, *, service: In
             if form.title:
                 service.add_task(form.incident_id, form.title, user_id, assignee=form.assignee,
                                  due_at=_due(form.due, config))
+        elif callback_id == FORM_VIEW:
+            meta, changes, errors = service.forms.check_slack(view)
+            if errors:
+                ack(response_action="errors", errors=errors)
+                return
+            ack()
+            service.forms.submit(meta["form"], int(meta["incident"]), user_id, changes, meta.get("request"))
         elif callback_id in (RETRO_SKIP_VIEW, RETRO_ANSWER_VIEW, RETRO_FOLLOW_UPS_VIEW):
             from . import retros as r
 

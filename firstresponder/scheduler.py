@@ -53,6 +53,8 @@ class Scheduler:
                 log.exception("Scheduler failed for incident %s", inc.id)
         if getattr(self.service, "retros", None) is not None:
             did["retros"] = self.service.retros.tick()
+        if getattr(self.service, "forms", None) is not None:
+            did["form_reminders"] = self.service.forms.tick()
         return did
 
     def due(self, wf, inc, now: datetime) -> bool:

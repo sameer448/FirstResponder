@@ -65,6 +65,10 @@ class TaskIn(BaseModel):
     due_at: datetime | None = None
 
 
+class FormIn(BaseModel):
+    answers: dict[str, Any] = Field(description="custom field slug -> value, for this form's fields")
+
+
 class TaskPatch(BaseModel):
     done: bool
 
@@ -328,6 +332,41 @@ def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None
             raise HTTPException(404, f"No alert source called {source!r}; add it under alert_sources") from None
         except AlertError as exc:
             raise HTTPException(422, str(exc)) from None
+
+    def _iso(value):
+        return value.isoformat() if value else None
+
+    @app.get("/api/v1/incidents/{incident_id}/forms")
+    def list_forms(incident_id: int, key=Depends(reader)):
+        inc = load(incident_id, key)
+        by_slug = {f.slug: f for f in service.config.custom_fields}
+        return {
+            "forms": [{"id": f.id, "title": f.title, "description": f.description or None,
+                       "fields": [{"slug": s, "name": by_slug[s].name, "type": by_slug[s].type,
+                                   "required": s in f.required, "options": list(by_slug[s].options) or None}
+                                  for s in f.fields]}
+                      for f in service.config.forms if f.applies(inc)],
+            "requests": [{"id": r.id, "form": r.form_id, "assignee": r.assignee, "due_at": _iso(r.due_at),
+                          "fulfilled_at": _iso(r.fulfilled_at), "fulfilled_by": r.fulfilled_by}
+                         for r in repo.form_requests(inc.id)],
+            "submissions": [{"id": s.id, "form": s.form_id, "by": s.user_id, "answers": s.answers,
+                             "submitted_at": _iso(s.submitted_at)} for s in repo.form_submissions(inc.id)],
+        }
+
+    @app.post("/api/v1/incidents/{incident_id}/forms/{form_id}", status_code=201)
+    def submit_form(incident_id: int, form_id: str, body: FormIn, key=Depends(writer)):
+        inc = load(incident_id, key)
+        if service.forms is None:
+            raise HTTPException(404, "Forms are not set up")
+        try:
+            changes, errors = service.forms.check(form_id, inc.id, body.answers)
+        except IncidentError as exc:
+            raise HTTPException(422, str(exc).replace("*", ""))
+        if errors:
+            raise HTTPException(422, {"answers": errors})
+        sub = run(lambda: service.forms.submit(form_id, inc.id, actor(key), changes))
+        return {"submission": {"id": sub.id, "form": sub.form_id, "by": sub.user_id, "answers": sub.answers,
+                               "submitted_at": _iso(sub.submitted_at)}}
 
     @app.post("/api/v1/incidents/{incident_id}/resolve")
     def resolve(incident_id: int, body: ResolveIn, key=Depends(writer)):
