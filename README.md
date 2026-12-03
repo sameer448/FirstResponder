@@ -493,6 +493,11 @@ restart loses nothing.
 
 ## Production
 
+**Managing settings and workflows through git and CI/CD** (pull requests,
+required approvals, automatic validation, staged deploys with automatic
+rollback): see [docs/config-as-code.md](docs/config-as-code.md) and the starter
+files in [examples/config-as-code/](examples/config-as-code).
+
 Put `firstresponder.yaml` and your `workflows/` folder in a `config/`
 folder (the web UI saves changes there, so it is mounted writable). Copy
 `.env.example` to `.env`, add `POSTGRES_PASSWORD`, then run

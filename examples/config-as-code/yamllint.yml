@@ -1,0 +1,17 @@
+# .yamllint.yml in your config repository.
+extends: default
+rules:
+  key-duplicates: enable          # the important one: parsers silently keep the last duplicate
+  line-length: disable
+  document-start: disable
+  truthy:
+    allowed-values: ["true", "false"]
+    check-keys: true              # a bare `on:` key becomes `true`; workflows use `triggers:`
+  comments:
+    min-spaces-from-content: 1
+  braces:
+    max-spaces-inside: 1
+  brackets:
+    max-spaces-inside: 1
+  indentation:
+    indent-sequences: whatever

@@ -5,7 +5,7 @@
     python -m firstresponder apikey create NAME [--write] [--private]
     python -m firstresponder apikey list
     python -m firstresponder apikey revoke NAME
-    python -m firstresponder workflows check
+    python -m firstresponder workflows check [--require-secrets]
     python -m firstresponder workflows dry-run WORKFLOW_ID --incident N [--trigger EVENT]
     python -m firstresponder user create NAME [--role admin|responder|viewer] [--generate]
     python -m firstresponder user list
@@ -92,6 +92,13 @@ def cmd_workflows(args) -> None:
             state = "enabled " if w.enabled else "disabled"
             print(f"{state} {w.id:<32} {', '.join(w.triggers):<45} {len(w.steps)} step(s)  [{w.source}]")
         print(f"\n{len(workflows)} workflow(s) valid.")
+        if args.require_secrets:
+            missing = {name: where for name, where in required_secrets(config, workflows).items()
+                       if not os.environ.get(name)}
+            if missing:
+                sys.exit("Missing environment variables (set them where FirstResponder runs, e.g. .env):\n"
+                         + "\n".join(f"  {name}  (used by {where})" for name, where in sorted(missing.items())))
+            print("All referenced secrets are set.")
         return
 
     from .events import incident_dict
@@ -109,6 +116,28 @@ def cmd_workflows(args) -> None:
     engine = WorkflowEngine(workflows=workflows, service=service, session=object(), submit=lambda *a: None)
     result = engine.dry_run(wf, incident_dict(inc, config, repo.roles(inc.id)), args.trigger or wf.triggers[0])
     print(json.dumps(result, indent=2, default=str))
+
+
+def required_secrets(config, workflows) -> dict[str, str]:
+    """Environment variables the settings and workflows refer to: name -> where."""
+    out: dict[str, str] = {}
+    for hook in config.webhooks:
+        out.setdefault(hook.secret_env, f"webhook {hook.name}")
+    if config.web.enabled and config.web.sso:
+        out.setdefault(config.web.sso.client_secret_env, "web.sso")
+    if config.zoom.enabled:
+        for name in ("ZOOM_ACCOUNT_ID", "ZOOM_CLIENT_ID", "ZOOM_CLIENT_SECRET"):
+            out.setdefault(name, "zoom")
+    for wf in workflows:
+        if not wf.enabled:
+            continue
+        for step in wf.steps:
+            for key in ("routing_key_env", "email_env", "token_env"):
+                if step.params.get(key):
+                    out.setdefault(str(step.params[key]), f"workflow {wf.id}")
+            for name in (step.params.get("headers_from_env") or {}).values():
+                out.setdefault(str(name), f"workflow {wf.id}")
+    return out
 
 
 def cmd_apikey(args) -> None:
@@ -291,7 +320,9 @@ def main(argv: list[str] | None = None) -> None:
     revoke.add_argument("name")
     wf = sub.add_parser("workflows", help="check or dry-run workflows")
     wf_sub = wf.add_subparsers(dest="action", required=True)
-    wf_sub.add_parser("check", help="validate every workflow file and list them")
+    check = wf_sub.add_parser("check", help="validate the settings and every workflow file, and list them")
+    check.add_argument("--require-secrets", action="store_true",
+                       help="also fail if an environment variable the settings or workflows refer to is not set")
     dry = wf_sub.add_parser("dry-run", help="show what a workflow would do for an incident, without doing it")
     dry.add_argument("workflow")
     dry.add_argument("--incident", type=int, required=True)
