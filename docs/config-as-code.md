@@ -59,6 +59,8 @@ firstresponder-config/
 ├── workflows/
 │   ├── sev1-security-escalation.yaml
 │   └── phishing-checklist.yaml
+├── workflow-tests/                    # scenarios CI runs on every pull request (section 3.4)
+│   └── escalation.yaml
 ├── ops/
 │   └── firstresponder-deploy.sh      # copied to the server once (section 3.3)
 ├── .github/
@@ -141,11 +143,75 @@ runs on every pull request:
 | Check | Catches |
 |---|---|
 | `yamllint` with `key-duplicates` | Duplicate keys. YAML parsers silently keep the last one, so a duplicated `severities:` would quietly replace the first. |
-| `python -m firstresponder workflows check` | Everything FirstResponder itself would refuse at start-up: unknown keys, invalid slugs, a custom field depending on a field defined below it, a workflow rule that names a severity or field that does not exist, an invalid schedule, a template syntax error, an `http.request` URL that is not https, and so on. It needs no Slack tokens or database, and writes nothing. |
+| `python -m firstresponder workflows check` | Everything FirstResponder itself would refuse at start-up: unknown keys, invalid slugs, a custom field depending on a field defined below it, a workflow rule that names a severity or field that does not exist, an invalid schedule, a template syntax error, an `http.request` URL that is not https, and so on. It checks the settings and **all** workflows together, so a settings change that breaks an existing workflow (removing a field or role it uses) fails here too. It also fills every template with a complete sample incident and the data each trigger really carries, so `{{ incident.nmae }}`, or `{{ event.data.to }}` in a workflow that also runs on `incident.declared`, fails instead of quietly sending blank text. It needs no Slack tokens or database, and writes nothing. |
+| `python -m firstresponder workflows test` | Your **workflow tests** (below): which workflows run for each scenario, and what their steps say. |
 | `gitleaks` | A token or password pasted into YAML by mistake. |
 
 Make the `validate` job a **required status check** (section 3.5), so a change
 that fails it cannot be merged.
+
+#### Workflow tests
+
+`workflows check` proves each workflow is valid; workflow tests prove they
+**behave** as intended, and keep behaving that way when someone changes a
+condition, a step or the settings. Each scenario describes an event on an
+incident and what should happen. Nothing is sent: steps are filled in exactly
+as a real run would, then compared.
+
+```yaml
+# workflow-tests/escalation.yaml
+scenarios:
+  - name: SEV1 security incident declared escalates
+    event: incident.declared              # any trigger, or manual / schedule
+    incident:                             # anything not given gets a sensible default
+      type: security
+      severity: sev1
+      custom_fields: {affected_systems: [Email]}
+      roles: {comms: U0123ABCD}
+    expect:
+      runs: [sev1-security-escalation]    # exactly these workflows, nothing else
+      steps:
+        sev1-security-escalation:
+          count: 3
+          actions: [slack.invite, slack.post_message, slack.dm]
+          text_contains: "SEV1 security incident"
+
+  - name: SEV2 security incident does not escalate
+    event: incident.declared
+    incident: {type: security, severity: sev2}
+    expect:
+      excludes: [sev1-security-escalation]   # or includes: [...] when other workflows may also run
+```
+
+Other keys: `event_data` (for example `{from: sev2, to: sev1}` on
+`incident.severity_changed`; sensible defaults are filled in), `actor` (who
+caused the event; a `workflow:` actor starts nothing, as at run time), and an
+incident's `status`, `name`, `summary`, `lead`, `private` and `resolution`.
+
+A scenario fails when the expected workflows do not run, unexpected ones do
+(with `runs`), a step count, action list or text differs, a step cannot be
+filled in, the scenario names a workflow that no longer exists (renamed or
+removed), or the incident is no longer valid with the settings (for example a
+severity that was removed). Starter scenarios for the example workflows are in
+`examples/config-as-code/workflow-tests/`.
+
+#### The impact comment
+
+On every pull request, the `impact` job in `validate.yml` compares the branch
+with its base and posts (then keeps updating) one comment:
+
+```
+### FirstResponder: what this change does
+| Workflow                 | Change              | Triggers                                     |
+| sev1-security-escalation | changed: conditions | incident.declared, incident.severity_changed |
+Workflow tests: 7 of 8 pass ❌
+- SEV2 security incident does not escalate: sev1-security-escalation ran, but it should not
+Scenarios that behave differently from the base branch
+| SEV2 security incident does not escalate | now runs `sev1-security-escalation` |
+```
+
+Reviewers see what the change *does*, not only the YAML diff. Run it locally
+with `python -m firstresponder workflows impact --base ../main-checkout/firstresponder.yaml`.
 
 ### 3.5 Approvals
 
@@ -216,10 +282,12 @@ Deploy outside the peak of an active SEV1 if you can.
 1. Create a branch and edit the YAML. The web UI's **Settings → Edit as YAML**
    and **Workflows → Dry run** are handy for drafting, but copy the result into
    your branch rather than saving it on the server.
-2. Check it on your machine (optional; CI does the same):
+2. Check it on your machine (optional; CI does the same), and add or update a
+   scenario in `workflow-tests/` for any behaviour you changed:
    ```bash
-   FIRSTRESPONDER_CONFIG=$PWD/firstresponder.yaml PYTHONPATH=../FirstResponder \
-     python -m firstresponder workflows check
+   export FIRSTRESPONDER_CONFIG=$PWD/firstresponder.yaml PYTHONPATH=../FirstResponder
+   python -m firstresponder workflows check
+   python -m firstresponder workflows test
    ```
 3. Open a pull request. Fill in the template: what changes for responders, and
    how you tested it.
@@ -350,6 +418,9 @@ That is useful in an emergency, but it bypasses review, so under this model:
 | `... .when.rules[0]: ['sev9'] are not valid for incident.severity; use slugs from firstresponder.yaml` | A workflow names a severity, type or status slug that is not defined. |
 | `custom_fields.x.show_when.fields.y: must name a custom field defined above this one` | Field order matters: move the controlling field up. |
 | `two workflows have the id 'x'` | Workflow IDs must be unique across all files. |
+| `Templates refer to things that do not exist: ... has no attribute 'nmae'` | A misspelled variable. If a value only exists for some triggers, guard it: `{{ event.data.to \| default('') }}`. |
+| `FAIL <scenario> - x ran, but the scenario does not expect it` | A change made a workflow fire where it did not before. Fix the condition, or update the scenario if the new behaviour is intended. |
+| `there is no workflow 'x' (renamed or removed?)` | A scenario refers to a workflow ID that no longer exists. |
 | `Missing environment variables ... PD_KEY (used by workflow page)` (deploy) | The change refers to a secret the server does not have. Add it to the server's environment and restart, then deploy again. |
 | Deploy stops with "Settings were changed on the server" | Someone saved in the web UI. See section 7. |
 | Deploy rolled back: "did not report it was running" | FirstResponder failed to start with the new settings. The job log includes the service log. Most often a missing secret or a Slack app change (for example a new slash command that is not in the Slack app yet). |
@@ -360,6 +431,7 @@ That is useful in an emergency, but it bypasses review, so under this model:
   editable for admins, and the deploy script's drift check catches the result.
 - **Settings apply on restart.** A pipeline deploy restarts the service (a few
   seconds), because FirstResponder does not watch its files for changes.
-- **The checks are static.** CI validates structure and references; it cannot
-  run a workflow against real incidents without a database. Use staging and
-  `workflows dry-run` there.
+- **Tests cover behaviour inside FirstResponder.** Workflow tests check which
+  workflows run and what their steps contain; they cannot tell whether a Slack
+  user ID exists or a Jira project accepts the issue. Staging, and the run log
+  of each workflow, cover that.

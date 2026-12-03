@@ -1,0 +1,30 @@
+- name: Customer data on declare posts legal guidance
+  event: incident.declared
+  incident: {type: data_breach, severity: sev2, custom_fields: {affected_systems: [Customer data]}}
+  expect:
+    runs: [customer-data-involved]
+    steps:
+      customer-data-involved:
+        count: 3
+        text_contains: ["Breach notification requirements", "loop in Legal"]
+
+- name: Customer data added later also triggers it
+  event: incident.custom_field_changed
+  event_data: {field: affected_systems, name: Affected systems, from: [Email], to: [Email, Customer data]}
+  incident: {type: security, severity: sev3, custom_fields: {affected_systems: [Email, Customer data]}}
+  expect:
+    includes: [customer-data-involved]
+
+- name: SEV1 and SEV2 resolutions get a retrospective reminder
+  event: incident.resolved
+  incident: {type: security, severity: sev2, status: resolved, custom_fields: {root_cause: Weak MFA policy}}
+  expect:
+    includes: [retro-reminder]
+    steps:
+      retro-reminder: {text_contains: "Weak MFA policy"}
+
+- name: SEV3 resolutions do not
+  event: incident.resolved
+  incident: {type: security, severity: sev3, status: resolved}
+  expect:
+    excludes: [retro-reminder]

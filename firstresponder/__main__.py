@@ -5,7 +5,9 @@
     python -m firstresponder apikey create NAME [--write] [--private]
     python -m firstresponder apikey list
     python -m firstresponder apikey revoke NAME
-    python -m firstresponder workflows check [--require-secrets]
+    python -m firstresponder workflows check [--require-secrets] [--no-strict]
+    python -m firstresponder workflows test [PATH ...]          (default: workflow-tests/ next to the config)
+    python -m firstresponder workflows impact --base BASE_CONFIG [--tests PATH ...]
     python -m firstresponder workflows dry-run WORKFLOW_ID --incident N [--trigger EVENT]
     python -m firstresponder user create NAME [--role admin|responder|viewer] [--generate]
     python -m firstresponder user list
@@ -80,17 +82,59 @@ def _workflows(config):
         sys.exit(f"Workflow error: {exc}")
 
 
+def _tests_paths(args) -> list[Path]:
+    if getattr(args, "paths", None):
+        return [Path(p) for p in args.paths]
+    if getattr(args, "tests", None):
+        return [Path(p) for p in args.tests]
+    default = _config_path().resolve().parent / "workflow-tests"
+    return [default] if default.exists() else []
+
+
 def cmd_workflows(args) -> None:
     import json
 
+    if args.action == "impact":
+        from .wftest import impact_markdown
+
+        print(impact_markdown(Path(args.base), _config_path(), _tests_paths(args)))
+        return
     config = _config()
     directory, workflows = _workflows(config)
+    if args.action == "test":
+        from .workflows import WorkflowError
+        from .wftest import load_scenarios, run_tests
+
+        paths = _tests_paths(args)
+        try:
+            scenarios = load_scenarios(paths)
+        except WorkflowError as exc:
+            sys.exit(f"Workflow test error: {exc}")
+        if not scenarios:
+            print("No workflow tests found (add scenario files to workflow-tests/).")
+            return
+        results = run_tests(scenarios, workflows, config)
+        for scenario, problems in results:
+            print(f"{'PASS' if not problems else 'FAIL'}  {scenario.name}  [{scenario.source}]")
+            for p in problems:
+                print(f"      - {p}")
+        failed = sum(1 for _, p in results if p)
+        print(f"\n{len(results) - failed} of {len(results)} scenario(s) pass.")
+        if failed:
+            sys.exit(1)
+        return
     if args.action == "check":
         if not workflows:
             print(f"No workflows in {directory}")
         for w in workflows:
             state = "enabled " if w.enabled else "disabled"
             print(f"{state} {w.id:<32} {', '.join(w.triggers):<45} {len(w.steps)} step(s)  [{w.source}]")
+        if not args.no_strict:
+            from .wftest import strict_problems
+
+            problems = strict_problems(workflows, config)
+            if problems:
+                sys.exit("Templates refer to things that do not exist:\n" + "\n".join(f"  {p}" for p in problems))
         print(f"\n{len(workflows)} workflow(s) valid.")
         if args.require_secrets:
             missing = {name: where for name, where in required_secrets(config, workflows).items()
@@ -331,6 +375,13 @@ def main(argv: list[str] | None = None) -> None:
     check = wf_sub.add_parser("check", help="validate the settings and every workflow file, and list them")
     check.add_argument("--require-secrets", action="store_true",
                        help="also fail if an environment variable the settings or workflows refer to is not set")
+    check.add_argument("--no-strict", action="store_true",
+                       help="skip filling templates with a sample incident to catch misspelled variables")
+    test = wf_sub.add_parser("test", help="run workflow test scenarios (nothing is sent)")
+    test.add_argument("paths", nargs="*", help="scenario files or folders (default: workflow-tests/)")
+    imp = wf_sub.add_parser("impact", help="markdown report of what changed compared with another checkout")
+    imp.add_argument("--base", required=True, help="the base checkout's firstresponder.yaml")
+    imp.add_argument("--tests", nargs="*", help="scenario files or folders (default: workflow-tests/)")
     dry = wf_sub.add_parser("dry-run", help="show what a workflow would do for an incident, without doing it")
     dry.add_argument("workflow")
     dry.add_argument("--incident", type=int, required=True)

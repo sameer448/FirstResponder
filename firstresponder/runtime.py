@@ -69,6 +69,12 @@ class Runtime:
             workflows = load_workflows(workflows_dir or self.workflows_dir(config), config)
         except WorkflowError as exc:
             raise ConfigError(f"The workflows would no longer be valid with this change: {exc}") from None
+        from .wftest import strict_problems
+
+        problems = strict_problems(workflows, config)
+        if problems:
+            raise ConfigError("A workflow template refers to something that does not exist: " + problems[0]
+                              + (f" (and {len(problems) - 1} more)" if len(problems) > 1 else ""))
         return targets, workflows
 
     def restart_needed(self, config: Config) -> list[str]:

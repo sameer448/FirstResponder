@@ -12,6 +12,7 @@ Copy these into your FirstResponder **config repository** (see
 | `yamllint.yml` | `.yamllint.yml` |
 | `gitignore` | `.gitignore` |
 | `ops/firstresponder-deploy.sh` | `ops/firstresponder-deploy.sh`, and installed on each host as `/usr/local/bin/firstresponder-deploy` |
+| `workflow-tests/*.yaml` | `workflow-tests/` (scenarios for the example workflows; adapt them to yours) |
 
 Replace `your-org` and the team names, and set `FIRSTRESPONDER_REF` to the
 version you run.
