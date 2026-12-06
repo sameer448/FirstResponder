@@ -1,0 +1,20 @@
+# When a retrospective is completed, open a Linear issue to track its follow-ups,
+# and save the issue key on the incident. Needs LINEAR_API_KEY (a personal API key,
+# lin_api_..., or an OAuth token) in .env, and a text custom field called jira_issue
+# (or point save_to_field at your own field). Find the team ID in Linear with
+# Cmd/Ctrl+K, "Copy model UUID", on the team.
+id: linear-retro-follow-ups
+name: Open a Linear issue for the retrospective follow-ups
+enabled: false
+triggers: [retro.completed]
+steps:
+  - action: linear.create_issue
+    api_key_env: LINEAR_API_KEY
+    team_id: 00000000-0000-4000-8000-000000000000      # replace with your team's ID
+    title: "Follow-ups from {{ incident.identifier }}: {{ incident.name }}"
+    description: |
+      Retrospective of **{{ incident.identifier }}** ({{ incident.severity.name }}) is complete.
+
+      Resolution: {{ incident.resolution }}
+    priority: 2                                           # 0 none, 1 urgent, 2 high, 3 medium, 4 low
+    save_to_field: jira_issue

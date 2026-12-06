@@ -33,7 +33,8 @@ def _iso(value: datetime | None) -> str | None:
 def task_dict(task: Task) -> dict:
     return {"id": task.id, "incident_id": task.incident_id, "title": task.title, "assignee": task.assignee,
             "due_at": _iso(task.due_at), "done": task.is_done, "done_by": task.done_by,
-            "done_at": _iso(task.done_at), "created_by": task.created_by, "created_at": _iso(task.created_at)}
+            "done_at": _iso(task.done_at), "created_by": task.created_by, "created_at": _iso(task.created_at),
+            "runbook": task.runbook, "section": task.section}
 
 
 class IncidentError(Exception):
@@ -62,6 +63,7 @@ class IncidentService:
         self.retros = None      # retros.RetroFlow, set at start-up
         self.assistant = None   # ai.Assistant, set at start-up
         self.forms = None       # customforms.FormsFlow, set at start-up
+        self.runbooks = None    # runbooks.RunbookFlow, set at start-up
 
     def _publish(self, event_type: str, inc: Incident, actor: str | None, data: dict | None = None) -> None:
         if self.events is None:
@@ -105,6 +107,7 @@ class IncidentService:
             log.error("%s: could not create the channel: %s", ident, reason)
             self.repo.add_event(inc.id, "error", None, f"Could not create the Slack channel: {reason}", now)
             self._dm(user_id, f"{ident} was recorded, but its Slack channel could not be created ({reason}).")
+            self._auto_runbooks(inc, actor)
             self._publish(events.DECLARED, inc, actor)
             return inc
         inc = self.repo.update(inc.id, channel_id=channel, channel_name=name)
@@ -127,9 +130,14 @@ class IncidentService:
         if notes:
             self._post(channel, messages.setup_notes(ident, notes))
         self._dm(user_id, messages.declared_dm(ident, channel))
+        self._auto_runbooks(self.repo.get(inc.id), actor)
         inc = self.repo.get(inc.id)
         self._publish(events.DECLARED, inc, actor)
         return inc
+
+    def _auto_runbooks(self, inc, actor: str) -> None:
+        if self.runbooks is not None and inc is not None:
+            self.runbooks.auto_attach(inc, actor)
 
     def _create_channel(self, itype: IncidentType, incident_name: str, now: datetime) -> tuple[str, str]:
         base = channel_name(self.config.channel_prefix, now.astimezone(self.config.tz).date(),
@@ -383,6 +391,8 @@ class IncidentService:
             self._publish(events.STATUS_CHANGED, inc, actor, changed["status"])
         if "severity" in changed:
             self._publish(events.SEVERITY_CHANGED, inc, actor, changed["severity"])
+            if inc.is_open:
+                self._auto_runbooks(inc, actor)
         self._publish_field_changes(inc, actor, field_diffs)
         return inc
 

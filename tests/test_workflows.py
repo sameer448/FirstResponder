@@ -385,7 +385,7 @@ class ExamplesTest(unittest.TestCase):
 
         root = Path(__file__).resolve().parent.parent
         loaded = load_workflows(root / "examples" / "workflows", load_config(str(root / "firstresponder.example.yaml")))
-        self.assertEqual(len(loaded), 10)
+        self.assertEqual(len(loaded), 13)
 
 
 class DryRunApiCliTest(unittest.TestCase):

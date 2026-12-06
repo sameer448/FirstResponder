@@ -98,6 +98,36 @@ class WebSettings:
 
 
 @dataclass(frozen=True)
+class RunbookStep:
+    title: str
+    section: str | None = None
+    assignee: str | None = None         # lead | role:<slug> (resolved when the runbook is attached)
+    due_in_minutes: int | None = None
+
+
+@dataclass(frozen=True)
+class RunbookDef:
+    """A checklist for a kind of incident. Attached to an incident, its steps become
+    tasks (grouped by section), so they are tracked, assigned and measured like any task."""
+
+    id: str
+    title: str
+    steps: tuple[RunbookStep, ...]
+    description: str = ""
+    url: str | None = None              # the full runbook (wiki, Confluence, Notion): bookmarked in the channel
+    incident_types: tuple[str, ...] = ()
+    severities: tuple[str, ...] = ()
+    auto_attach: bool = False           # attach when an incident matches (declared, or its type or severity changes)
+
+    def applies(self, inc) -> bool:
+        if self.incident_types and inc.type_slug not in self.incident_types:
+            return False
+        if self.severities and inc.severity_slug not in self.severities:
+            return False
+        return True
+
+
+@dataclass(frozen=True)
 class ManagedBy:
     """Where settings are changed. git: firstresponder.yaml and the workflows are
     read-only in the web console; changes go through pull requests and the pipeline."""
@@ -282,8 +312,12 @@ class Config:
     retrospectives: RetroSettings = field(default_factory=RetroSettings)
     ai: AiSettings = field(default_factory=AiSettings)
     managed_by: ManagedBy = field(default_factory=ManagedBy)
+    runbooks: tuple[RunbookDef, ...] = ()
     forms: tuple[FormDef, ...] = ()
     form_layout: dict = field(default_factory=dict)   # "declare" | "update" | "resolve" -> FormLayout
+
+    def runbook(self, runbook_id: str) -> "RunbookDef | None":
+        return next((r for r in self.runbooks if r.id == runbook_id), None)
 
     def form(self, form_id: str) -> "FormDef | None":
         return next((f for f in self.forms if f.id == form_id), None)
@@ -339,7 +373,7 @@ _TOP_KEYS = {
     "incident_types", "default_incident_type", "default_next_update_minutes", "reminder_minutes_before",
     "pin_kickoff_message", "zoom", "default_bookmarks", "webhooks", "api", "web", "custom_fields", "workflows_dir",
     "audit", "alert_sources", "update_overdue_minutes", "retrospectives", "ai", "forms", "form_layout",
-    "managed_by",
+    "managed_by", "runbooks",
 }
 _FIELD_KEYS = {"slug", "name", "type", "forms", "required", "options", "description", "show_when",
                "show_on_pinned_message"}
@@ -538,6 +572,88 @@ def _web(raw) -> WebSettings:
         sso=sso,
         password_login=password_login,
     )
+
+
+_RUNBOOK_STEP_KEYS = {"title", "assignee", "due_in_minutes"}
+
+
+def _runbook_step(raw, where: str, section: str | None, roles: set[str]) -> RunbookStep:
+    if isinstance(raw, str):
+        raw = {"title": raw}
+    raw = _mapping(raw, where)
+    if set(raw) - _RUNBOOK_STEP_KEYS:
+        raise ConfigError(f"{where}: unknown keys {sorted(set(raw) - _RUNBOOK_STEP_KEYS)}")
+    title = " ".join(str(raw.get("title") or "").split())
+    if not 1 <= len(title) <= 300:
+        raise ConfigError(f"{where}.title must be 1-300 characters")
+    assignee = str(raw.get("assignee") or "").strip() or None
+    if assignee and assignee != "lead":
+        if not assignee.startswith("role:") or assignee[5:] not in roles:
+            raise ConfigError(f"{where}.assignee must be lead or role:<slug> with a role defined under roles "
+                              f"(known: {sorted(roles)})")
+    due = raw.get("due_in_minutes")
+    if due is not None and (isinstance(due, bool) or not isinstance(due, int) or not 1 <= due <= 60 * 24 * 90):
+        raise ConfigError(f"{where}.due_in_minutes must be a whole number of minutes from 1 to 129600 (90 days)")
+    return RunbookStep(title=title, section=section, assignee=assignee, due_in_minutes=due)
+
+
+def _runbooks(raw, types, severities, roles) -> tuple[RunbookDef, ...]:
+    role_slugs = {r.slug for r in roles}
+    out = []
+    for i, item in enumerate(_list(raw, "runbooks")):
+        item = _mapping(item, f"runbooks[{i}]")
+        unknown = set(item) - {"id", "title", "description", "url", "when", "auto_attach", "steps", "sections"}
+        if unknown:
+            raise ConfigError(f"runbooks[{i}]: unknown keys {sorted(unknown)}")
+        rb_id = str(item.get("id") or "")
+        if not _FORM_ID.match(rb_id):
+            raise ConfigError(f"runbooks[{i}].id must be lowercase letters, numbers and hyphens, e.g. phishing-response")
+        where = f"runbooks.{rb_id}"
+        title = " ".join(str(item.get("title") or "").split())
+        if not 1 <= len(title) <= 80:
+            raise ConfigError(f"{where}.title must be 1-80 characters")
+        url = str(item.get("url") or "").strip() or None
+        if url and not url.startswith("https://"):
+            raise ConfigError(f"{where}.url must be an https:// link")
+        if ("steps" in item) == ("sections" in item):
+            raise ConfigError(f"{where}: give either steps or sections (each with a title and steps)")
+        steps: list[RunbookStep] = []
+        if "steps" in item:
+            for j, s in enumerate(_list(item["steps"], f"{where}.steps")):
+                steps.append(_runbook_step(s, f"{where}.steps[{j}]", None, role_slugs))
+        else:
+            for k, sec in enumerate(_list(item["sections"], f"{where}.sections")):
+                sec = _mapping(sec, f"{where}.sections[{k}]")
+                if set(sec) - {"title", "steps"}:
+                    raise ConfigError(f"{where}.sections[{k}] takes title and steps")
+                name = " ".join(str(sec.get("title") or "").split())
+                if not 1 <= len(name) <= 60:
+                    raise ConfigError(f"{where}.sections[{k}].title must be 1-60 characters")
+                for j, s in enumerate(_list(sec.get("steps"), f"{where}.sections[{k}].steps")):
+                    steps.append(_runbook_step(s, f"{where}.sections[{k}].steps[{j}]", name, role_slugs))
+        if not 1 <= len(steps) <= 50:
+            raise ConfigError(f"{where} needs 1 to 50 steps")
+        when = _mapping(item.get("when"), f"{where}.when")
+        if set(when) - {"incident_types", "severities"}:
+            raise ConfigError(f"{where}.when takes incident_types and severities")
+        when_types = tuple(slugify(str(t)) for t in _list(when.get("incident_types"), f"{where}.when"))
+        when_sevs = tuple(slugify(str(s)) for s in _list(when.get("severities"), f"{where}.when"))
+        if set(when_types) - {t.slug for t in types}:
+            raise ConfigError(f"{where}.when.incident_types: unknown {sorted(set(when_types) - {t.slug for t in types})}")
+        if set(when_sevs) - {s.slug for s in severities}:
+            raise ConfigError(f"{where}.when.severities: unknown {sorted(set(when_sevs) - {s.slug for s in severities})}")
+        auto = item.get("auto_attach", False)
+        if not isinstance(auto, bool):
+            raise ConfigError(f"{where}.auto_attach must be true or false")
+        if auto and not (when_types or when_sevs):
+            raise ConfigError(f"{where}: auto_attach needs when: (incident_types and/or severities), "
+                              "or it would be attached to every incident")
+        out.append(RunbookDef(id=rb_id, title=title, steps=tuple(steps),
+                              description=str(item.get("description") or "").strip()[:2000], url=url,
+                              incident_types=when_types, severities=when_sevs, auto_attach=auto))
+    if len({r.id for r in out}) != len(out):
+        raise ConfigError("runbooks has two runbooks with the same id")
+    return tuple(out)
 
 
 def _managed_by(raw) -> ManagedBy:
@@ -929,6 +1045,7 @@ def parse_config(data) -> Config:
     zoom = _mapping(data.get("zoom"), "zoom")
     severities = _choices(data.get("severities"), "severities", DEFAULT_SEVERITIES)
     custom = _custom_fields(data.get("custom_fields"), types, severities)
+    roles = _choices(data.get("roles"), "roles", DEFAULT_ROLES)
     return Config(
         slash_command=command,
         identifier_prefix=str(data.get("identifier_prefix", "IR")).strip() or "IR",
@@ -940,7 +1057,7 @@ def parse_config(data) -> Config:
         announce_channel=str(announce) if announce else None,
         severities=severities,
         statuses=_choices(data.get("statuses"), "statuses", DEFAULT_STATUSES),
-        roles=_choices(data.get("roles"), "roles", DEFAULT_ROLES),
+        roles=roles,
         incident_types=types,
         default_incident_type=slugify(str(default_type)) if default_type else None,
         default_next_update_minutes=_int(data.get("default_next_update_minutes"), "default_next_update_minutes", 60, 1),
@@ -958,6 +1075,7 @@ def parse_config(data) -> Config:
         audit=_audit(data.get("audit")),
         retrospectives=_retros(data.get("retrospectives"), severities),
         managed_by=_managed_by(data.get("managed_by")),
+        runbooks=_runbooks(data.get("runbooks"), types, severities, roles),
         forms=_forms(data.get("forms"), custom, types, severities),
         form_layout=_form_layout(data.get("form_layout"), custom),
         ai=_ai(data.get("ai")),

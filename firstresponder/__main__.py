@@ -176,7 +176,7 @@ def required_secrets(config, workflows) -> dict[str, str]:
         if not wf.enabled:
             continue
         for step in wf.steps:
-            for key in ("routing_key_env", "email_env", "token_env"):
+            for key in ("routing_key_env", "email_env", "token_env", "api_key_env"):
                 if step.params.get(key):
                     out.setdefault(str(step.params[key]), f"workflow {wf.id}")
             for name in (step.params.get("headers_from_env") or {}).values():
@@ -289,6 +289,9 @@ def cmd_run(_args) -> None:
 
     service.retros = RetroFlow(service)
     service.forms = FormsFlow(service)
+    from .runbooks import RunbookFlow
+
+    service.runbooks = RunbookFlow(service)
     service.assistant = Assistant(lambda: service.config.ai, env=os.environ, people=service.retros.name)
     service.retros.assistant = service.assistant
     if config.ai.enabled:

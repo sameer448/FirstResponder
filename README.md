@@ -35,6 +35,7 @@ Apache-2.0 licensed.
 | `/ir note <text>` | incident channel | Adds a note to the timeline. |
 | `/ir retro` | incident channel | After resolve: starts the retrospective, or opens your answers to it. |
 | `/ir form [id]` | incident channel | Lists the custom forms for this incident, or opens one. |
+| `/ir runbook [id]` | incident channel | Shows runbook progress and the runbooks you can attach, or attaches one. |
 | `/ir summary` | incident channel | AI catch-up on the incident, only you see it (when AI assistance is on). |
 | `/ir timeline` | incident channel | Shows the timeline (only you see it). |
 | `/ir resolve` | incident channel | Resolves the incident, records the resolution and duration, cancels the reminder. |
@@ -76,6 +77,43 @@ the **Tasks** button, a workflow step (`incident.add_task`), the web UI or the
 API. Owners are added to the channel. Tasks can still be added and ticked off
 after the incident is resolved, and every open task shows on the web UI's
 **Tasks** page.
+
+### Runbooks
+
+A runbook is a checklist for a kind of incident, kept in `firstresponder.yaml`
+(see `runbooks:` in [firstresponder.example.yaml](firstresponder.example.yaml)).
+Attaching one to an incident turns its steps into follow-up tasks, grouped in
+sections, so each step can have an owner (`assignee: lead` or `role:<slug>`,
+filled in from whoever holds the role at that moment) and a due time
+(`due_in_minutes`), and is ticked off, reminded and measured like any task.
+The checklist is posted in the channel with a **Tick off steps** button, and
+the full runbook (`url:`, e.g. a Confluence or Notion page) is bookmarked.
+
+- **Automatically:** `auto_attach: true` with `when: {incident_types: [...],
+  severities: [...]}` attaches it when an incident is declared, or when its
+  severity changes, to one that matches.
+- **By hand:** `/ir runbook` lists the attached runbooks with their progress and
+  the ones that fit; `/ir runbook ransomware` attaches one. Also from the
+  incident's **Runbooks** tab in the web UI, and the API.
+- **From a workflow:** `action: incident.attach_runbook` with `runbook: <id>`.
+
+A runbook is attached at most once per incident. The **Metrics** page shows,
+per runbook, how many steps get done and how long they take.
+
+### Metrics
+
+The web UI's **Metrics** page covers the last 30, 90, 180 or 365 days, for all
+incidents or one type or severity:
+
+- incidents declared (and the change from the previous period), and how many are open;
+- **time to resolve** (median and 90th percentile) and **time to first update**;
+- how often an update became overdue;
+- follow-ups done and past due, and retrospectives completed or skipped;
+- charts per week (per month beyond 90 days), and tables by severity, type and runbook.
+
+**Export CSV** gives one row per incident with the same measures, for your own
+reporting. `GET /api/v1/metrics?days=90&type=&severity=` returns the same as
+JSON. Private incidents count only for people (and API keys) that can see them.
 
 ## Quick start (a test workspace on your own computer)
 
@@ -528,6 +566,9 @@ commander through PagerDuty. See `examples/workflows/`.
 | `incident.request_form` | `form` (a custom form id); `assignee` (`lead`, `role:<slug>` or a Slack user ID), `due_in_hours`, `note` |
 | `pagerduty.event` | `routing_key_env` (the variable holding the PagerDuty integration key); `summary`, `severity` (critical, error, warning, info), `event_action` (trigger, acknowledge, resolve; default trigger), `dedup_key` (default the incident identifier), `source` |
 | `jira.create_issue` | `base_url` (https://…atlassian.net), `project` (key), `summary`, `email_env`, `token_env`; `issue_type` (default Task), `description`, `labels`, `post_link` (default true: link and bookmark in the channel), `save_to_field` (custom field for the issue key) |
+| `linear.create_issue` | `api_key_env` (a personal API key `lin_api_…`, or an OAuth token), `team_id` (the team's UUID), `title`; `description` (Markdown), `priority` (0 none, 1 urgent, 2 high, 3 medium, 4 low), `label_ids`, `project_id`, `post_link` (default true), `save_to_field` |
+| `opsgenie.alert` | `api_key_env` (an Opsgenie API integration key); `alert_action` (create, acknowledge, close; default create), `message` (needed to create), `alias` (default the incident identifier, so later steps acknowledge or close the same alert), `priority` (P1–P5, default P3), `description`, `responders` (e.g. `{type: team, name: SecOps}`; types team, user, escalation, schedule), `tags`, `note`, `region` (us or eu) |
+| `incident.attach_runbook` | `runbook` (a runbook id). Does nothing if it is already attached |
 | `http.request` | `url`; `method` (default POST), `json` or `body`, `headers`, `headers_from_env`, `timeout` (seconds) |
 
 Every step can have a `name` and `continue_on_error: true`. Otherwise the
@@ -611,6 +652,9 @@ Keys are shown once and stored only as a hash. Send them as
 | `POST /api/v1/incidents/{id}/resolve` | write | Resolve |
 | `GET /api/v1/incidents/{id}/tasks` · `GET /api/v1/tasks?state=open\|done\|all&assignee=` | read | Tasks |
 | `POST /api/v1/incidents/{id}/tasks` | write | Add a task: `{"title": "…", "assignee": "U…", "due_at": "…"}` |
+| `GET /api/v1/incidents/{id}/runbooks` | read | Attached runbooks with their steps, and the ones that could be attached |
+| `POST /api/v1/incidents/{id}/runbooks/{runbook}` | write | Attach a runbook |
+| `GET /api/v1/metrics?days=30\|90\|180\|365&type=&severity=` | read | The Metrics page as JSON |
 | `PATCH /api/v1/tasks/{id}` | write | `{"done": true}` or `false` |
 | `GET /api/v1/incidents/{id}/retrospective` | read | The retrospective draft as Markdown |
 
@@ -625,7 +669,7 @@ Every change to an incident is recorded as an event:
 `incident.status_changed` · `incident.severity_changed` · `incident.lead_changed` ·
 `incident.roles_changed` · `incident.note_added` · `incident.custom_field_changed` ·
 `incident.resolved` · `incident.update_overdue` · `task.created` · `task.completed` · `task.reopened` ·
-`retro.started` · `retro.skipped` · `retro.completed` · `form.requested` · `form.submitted`
+`retro.started` · `retro.skipped` · `retro.completed` · `form.requested` · `form.submitted` · `runbook.attached`
 
 Webhooks listed in `firstresponder.yaml` receive these events as JSON POSTs:
 
@@ -684,16 +728,17 @@ of the host only.
   in the channel as a setup note and the rest of the setup still runs.
 
 ## Roadmap
-- [x] Declare, private channel, invites by type, bookmarks, Zoom, kickoff, reminders
-- [x] Updates, roles, notes, timeline, resolve; buttons on the pinned message
+- [x] Core: declare, private channels, invites by type, bookmarks, Zoom, kickoff, updates, roles, notes, timeline, resolve
 - [x] Phase 1: event log, signed webhooks, REST API with keys, database migrations
-- [x] Phase 2: custom fields and forms (10 field types, required and conditional fields)
-- [x] Phase 3: workflows as YAML (triggers, conditions, 8 actions, templates, run log, dry-run)
-- [x] Phase 4: web UI (dashboard, incidents, tasks, retrospectives, settings editor, users), follow-up tasks, redesigned Slack messages and channel topic
-- [x] Phase 5: single sign-on (Slack, OIDC), audit log, private incidents, alerts from monitoring tools, PagerDuty and Jira actions, scheduled workflows and overdue escalation
-- [x] Phase 6: retrospectives in the incident channel; optional AI catch-ups and retrospective summaries (Claude via Anthropic or Bedrock, redacted, drafts only)
-- [x] Workflow tests and PR impact comments; custom forms with requests, and layout for the built-in forms
-- [ ] Next: regulatory clocks (GDPR, SEC, HIPAA), runbook checklists per type, metrics dashboard, status page, Microsoft Teams
+- [x] Phase 2: custom fields, conditional forms, custom forms with requests
+- [x] Phase 3: workflows as YAML (triggers, conditions, actions, templates, run log, dry run), workflow tests and impact comments
+- [x] Phase 4: web UI (dashboard, incidents, tasks, retrospectives, settings editor, users), follow-up tasks, redesigned Slack messages
+- [x] Phase 5: single sign-on, audit log, private incidents, alert intake, PagerDuty and Jira, scheduled workflows, overdue escalation
+- [x] Phase 6: retrospectives in the channel; optional AI catch-ups and summaries (redacted, drafts only)
+- [x] Config as code: read-only "managed in git" mode; GitHub and GitLab pipelines; deploys over SSH or to AWS ECS
+- [x] Metrics page and CSV/API export; runbooks; Opsgenie and Linear actions
+- [ ] Next: computed fields and nested conditions; status page; Google Meet; Microsoft Teams
+- [ ] Later: regulatory clocks (GDPR, SEC, HIPAA) with business-day deadlines
 
 ## Development
 ```

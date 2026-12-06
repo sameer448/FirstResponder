@@ -433,3 +433,16 @@ pre.out { background: var(--panel-2); border: 1px solid var(--border); padding: 
 fieldset.ro { border: 0; padding: 0; margin: 0; min-width: 0; }
 fieldset.ro[disabled] .btn, fieldset.ro[disabled] input, fieldset.ro[disabled] select, fieldset.ro[disabled] textarea { opacity: .6; cursor: not-allowed; }
 .flash.managed a { margin-left: 6px; font-weight: 600; }
+.section-label.pad-x { padding: 12px 20px 2px; margin: 0; }
+.row.between { justify-content: space-between; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--border); }
+.row.between:last-of-type { border-bottom: 0; }
+.stats.six { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+@media (max-width: 1200px) { .stats.six { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 700px) { .stats.six { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.share { display: grid; grid-template-columns: minmax(80px, 1fr) 32px; gap: 10px; align-items: center; max-width: 260px; }
+.share .track { height: 8px; background: var(--panel-3); border-radius: 999px; overflow: hidden; }
+.share .fill { height: 100%; border-radius: 999px; }
+.share .n { text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; }
+details.card ul { margin: 8px 0 0; padding-left: 18px; line-height: 1.6; }
+.grid.even { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (max-width: 1180px) { .grid.even { grid-template-columns: 1fr; } }

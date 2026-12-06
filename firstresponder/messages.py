@@ -294,7 +294,7 @@ def announce_resolved_text(identifier: str, took: timedelta) -> str:
 TIMELINE_ICONS = {
     "declared": ":rotating_light:", "update": ":mega:", "lead": ":crown:", "roles": ":busts_in_silhouette:",
     "note": ":memo:", "field": ":pencil2:", "task": ":ballot_box_with_check:", "task_done": ":white_check_mark:",
-    "resolved": ":checkered_flag:", "error": ":warning:", "overdue": ":hourglass:", "alert": ":bell:", "retro": ":mag:", "form": ":clipboard:",
+    "resolved": ":checkered_flag:", "error": ":warning:", "overdue": ":hourglass:", "alert": ":bell:", "retro": ":mag:", "form": ":clipboard:", "runbook": ":clipboard:",
 }
 
 
@@ -328,6 +328,34 @@ def task_line(task) -> str:
 def task_created_message(identifier: str, task, actor: str) -> tuple[str, list[dict]]:
     text = f"New task on {identifier}: {escape(task.title)}"
     return text, [_section(f":ballot_box_with_check: *New task* from {mention(actor)}\n{task_line(task)}")]
+
+
+def runbook_message(identifier: str, incident_id: int, runbook, tasks, actor: str,
+                    notes: list[str] | None = None) -> tuple[str, list[dict]]:
+    """The checklist posted when a runbook is attached."""
+    text = f"Runbook attached to {identifier}: {runbook.title}"
+    blocks = [_section(f":clipboard: *Runbook: {escape(runbook.title)}*  ·  {len(tasks)} steps, attached by "
+                       f"{mention(actor)}" + (f"\n{escape(runbook.description)}" if runbook.description else ""))]
+    section, lines = None, []
+
+    def flush():
+        if lines:
+            title = f"*{escape(section)}*\n" if section else ""
+            blocks.append(_section(title + "\n".join(lines)))
+
+    for t in tasks:
+        if t.section != section:
+            flush()
+            section, lines = t.section, []
+        lines.append(task_line(t))
+    flush()
+    if notes:
+        blocks.append(_context(*[f":warning: {escape(n)}" for n in notes[:5]]))
+    elements = [_button(":ballot_box_with_check: Tick off steps", BTN_TASKS, str(incident_id), "primary")]
+    if runbook.url:
+        elements.append(_button(":book: Full runbook", BTN_LINK, str(incident_id), url=runbook.url))
+    blocks.append({"type": "actions", "elements": elements})
+    return text, blocks[:50]
 
 
 def task_done_message(task, actor: str) -> str:
@@ -368,6 +396,7 @@ def help_text(command: str) -> str:
         f":memo: `{command} note <text>`: add a note to the timeline",
         f":mag: `{command} retro`: start the retrospective, or add your answers to it",
         f":clipboard: `{command} form [name]`: list the forms for this incident, or open one",
+        f":books: `{command} runbook [name]`: see runbook progress and the ones you can attach, or attach one",
         f":sparkles: `{command} summary`: catch up on the incident (when AI assistance is on; only you see it)",
         f":scroll: `{command} timeline`: show the timeline (only you see it)",
         f":white_check_mark: `{command} resolve`: resolve the incident",
