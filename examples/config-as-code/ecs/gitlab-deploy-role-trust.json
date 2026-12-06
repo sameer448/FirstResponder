@@ -1,0 +1,15 @@
+{
+  "_comment": "Trust policy for the deploy role when the config repository is on GitLab (gitlab.com; for self-managed GitLab use your instance's host). Add the IAM OIDC provider gitlab.com with audience sts.amazonaws.com. The permissions policy is the same as in github-deploy-role.json. Only pipelines on the protected main branch can assume the role.",
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {"Federated": "arn:aws:iam::111122223333:oidc-provider/gitlab.com"},
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {"gitlab.com:aud": "sts.amazonaws.com"},
+        "StringLike": {"gitlab.com:sub": "project_path:your-group/firstresponder-config:ref_type:branch:ref:main"}
+      }
+    }
+  ]
+}

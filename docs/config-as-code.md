@@ -307,6 +307,42 @@ during those few seconds fails, and the person can simply run it again. A
 workflow run that is in progress is cut short, and its run log shows it.
 Deploy outside the peak of an active SEV1 if you can.
 
+### 3.7 On GitLab instead of GitHub
+
+Everything above the pipeline (the YAML, workflow tests, the deploy script,
+the ECS image) is the same. The GitLab files are in
+[`examples/config-as-code/`](../examples/config-as-code):
+
+| GitHub | GitLab |
+|---|---|
+| `.github/workflows/validate.yml` | `validate`, `secret-scan` and `impact` jobs in [`gitlab-ci.yml`](../examples/config-as-code/gitlab-ci.yml) (copy to `.gitlab-ci.yml`) |
+| Impact comment with `GITHUB_TOKEN` | [`ci/post_impact_note.py`](../examples/config-as-code/ci/post_impact_note.py) with `FIRSTRESPONDER_GITLAB_TOKEN`, a project access token (api scope, Reporter role); without it the impact is printed in the job log |
+| `deploy.yml` / `deploy-ecs.yml` | `staging-ssh`/`production-ssh` or `build-ecs`/`staging-ecs`/`production-ecs`, chosen by the CI/CD variable `DEPLOY_TARGET` (`ssh` or `ecs`) |
+| GitHub OIDC to AWS | GitLab `id_tokens` to AWS: trust policy in [`ecs/gitlab-deploy-role-trust.json`](../examples/config-as-code/ecs/gitlab-deploy-role-trust.json), same permissions |
+| `.github/CODEOWNERS` | [`.gitlab/CODEOWNERS`](../examples/config-as-code/gitlab/CODEOWNERS), with sections |
+| `.github/pull_request_template.md` | `.gitlab/merge_request_templates/Default.md` |
+| Environment with required reviewers | `production-*` is a **manual** job that blocks the pipeline until someone runs it; with GitLab Premium also add **deployment approvals** to the protected `production` environment |
+
+Set up in the GitLab project:
+
+1. **Protect the default branch:** allowed to merge: Maintainers; allowed to
+   push: No one. Under Merge requests, turn on **Pipelines must succeed** and
+   (Premium) **Require approval from code owners**, with at least one approval.
+2. **CI/CD variables**, protected and, for secrets, masked:
+   `FIRSTRESPONDER_REPO_TOKEN` (if FirstResponder's repository is private),
+   `FIRSTRESPONDER_GITLAB_TOKEN`, `DEPLOY_TARGET`, and the deploy variables
+   listed at the top of `gitlab-ci.yml`, scoped to the `staging`,
+   `production` (and, for ECS, `build`) environments. SSH keys and known
+   hosts go in as **File** variables.
+3. **Protected environments** `staging` and `production`: only the deploy
+   group may deploy (Premium: add approval rules to `production`).
+4. **Runners:** the ECS build uses Docker-in-Docker, so it needs a runner
+   that allows privileged containers (GitLab.com's shared runners do).
+
+The ECS jobs also confirm that the new task definition revision is the one
+running after the service settles, so a circuit-breaker rollback fails the
+job instead of passing silently.
+
 ## 4. Making a change
 
 1. Create a branch and edit the YAML. The web UI's **Settings → Edit as YAML**
@@ -326,6 +362,23 @@ Deploy outside the peak of an active SEV1 if you can.
 6. Approve the `production` deployment in the pipeline.
 
 ### Examples
+
+**A materiality assessment, end to end.** Three pieces, all YAML:
+
+1. Fields and a custom form in `firstresponder.yaml` (`material`,
+   `materiality_rationale`, and `forms: [{id: materiality, ...}]`).
+2. [`request-materiality.yaml`](../examples/workflows/request-materiality.yaml)
+   asks the Communications Lead to fill it in within 24 hours on SEV1
+   security and data breach incidents.
+3. [`material-escalation.yaml`](../examples/workflows/material-escalation.yaml)
+   reacts to the answer: on `form.submitted` for that form with
+   `material: "Yes"`, it messages the general counsel and the CISO, invites
+   counsel to the channel, and gives the lead a disclosure task.
+
+[`workflow-tests/materiality.yaml`](../examples/config-as-code/workflow-tests/materiality.yaml)
+pins this down: who is asked, that "Yes" escalates, that "No" and other forms
+do not. A change that breaks any of it fails CI.
+
 
 **Invite the legal team to data breach incidents.**
 ```yaml

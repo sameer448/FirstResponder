@@ -1,0 +1,198 @@
+# .gitlab-ci.yml in your config repository (GitLab).
+#
+# Every merge request: YAML lint, settings and workflow check, workflow tests,
+# secret scan, and a comment saying what the change does. Make the pipeline
+# required: Settings -> Merge requests -> "Pipelines must succeed".
+#
+# After a merge to the default branch, if the CI/CD variable DEPLOY_TARGET is
+# "ssh" or "ecs": deploy to staging, then to production when someone runs the
+# manual production job (with GitLab Premium, add deployment approvals to the
+# protected "production" environment as well).
+#
+# CI/CD variables (Settings -> CI/CD -> Variables):
+#   FIRSTRESPONDER_REPO_TOKEN    masked: read-only token for FirstResponder's repository, if it is private
+#   FIRSTRESPONDER_GITLAB_TOKEN  masked: project access token (api scope, Reporter) for the impact comment
+#   DEPLOY_TARGET                ssh | ecs (unset: validate only, never deploy)
+#   ssh, scoped to each environment (protected):
+#     DEPLOY_SSH_KEY (type File), DEPLOY_KNOWN_HOSTS (type File), FIRSTRESPONDER_HOST
+#   ecs (protected; the AWS and ECS ones scoped to build / staging / production):
+#     AWS_REGION, AWS_DEPLOY_ROLE_ARN, ECR_REPOSITORY, ECS_CLUSTER, ECS_SERVICE, ECS_TASK_FAMILY
+
+variables:
+  FIRSTRESPONDER_REPO_URL: https://github.com/your-org/FirstResponder.git
+  FIRSTRESPONDER_REF: v0.9.0          # a tag or branch: the version you run in production
+  CONTAINER_NAME: firstresponder      # ECS only: the container in the task definition
+  PIP_CACHE_DIR: $CI_PROJECT_DIR/.cache/pip
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never                     # no duplicate branch pipeline while a merge request is open
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "web"
+
+stages: [validate, build, staging, production]
+
+default:
+  interruptible: true
+
+.fetch_firstresponder: &fetch_firstresponder
+  - |
+    url="$FIRSTRESPONDER_REPO_URL"
+    if [ -n "${FIRSTRESPONDER_REPO_TOKEN:-}" ]; then
+      url=$(printf '%s' "$url" | sed "s#^https://#https://oauth2:${FIRSTRESPONDER_REPO_TOKEN}@#")
+    fi
+    git clone -q --depth 1 --branch "$FIRSTRESPONDER_REF" "$url" .firstresponder
+    echo "FirstResponder $FIRSTRESPONDER_REF at $(git -C .firstresponder rev-parse --short HEAD)"
+
+.python:
+  image: python:3.12-slim
+  cache:
+    key: pip-$FIRSTRESPONDER_REF
+    paths: [.cache/pip]
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends git > /dev/null
+    - *fetch_firstresponder
+    - pip install -q -r .firstresponder/requirements.txt yamllint==1.35.1
+    - export FIRSTRESPONDER_CONFIG="$CI_PROJECT_DIR/firstresponder.yaml" PYTHONPATH="$CI_PROJECT_DIR/.firstresponder"
+
+# ---- every change ------------------------------------------------------------------------------
+
+validate:
+  stage: validate
+  extends: .python
+  script:
+    - yamllint --strict firstresponder.yaml workflows/ $(test -d workflow-tests && echo workflow-tests/)
+    - python -m firstresponder workflows check
+    - python -m firstresponder workflows test
+
+secret-scan:
+  stage: validate
+  image:
+    name: zricethezav/gitleaks:v8.18.4
+    entrypoint: [""]
+  script:
+    - gitleaks detect --source . --no-git --redact --verbose
+
+impact:
+  # A comment on the merge request: which workflows changed, and which test
+  # scenarios now behave differently from the target branch. Informational.
+  stage: validate
+  extends: .python
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  allow_failure: true
+  script:
+    - git fetch -q --depth 1 origin "$CI_MERGE_REQUEST_DIFF_BASE_SHA"
+    - mkdir .base && git archive FETCH_HEAD | tar -x -C .base
+    - python -m firstresponder workflows impact --base .base/firstresponder.yaml > impact.md
+    - python ci/post_impact_note.py impact.md
+
+# ---- deploy over SSH (DEPLOY_TARGET=ssh) ----------------------------------------------------------
+
+.ssh_deploy:
+  image: alpine:3.20
+  interruptible: false
+  resource_group: firstresponder-deploy   # never two deploys at once
+  script:
+    - apk add -q --no-cache openssh-client
+    - install -m 700 -d ~/.ssh
+    - install -m 600 "$DEPLOY_SSH_KEY" ~/.ssh/id_ed25519
+    - cp "$DEPLOY_KNOWN_HOSTS" ~/.ssh/known_hosts
+    # The key's forced command runs firstresponder-deploy; this argument is the commit.
+    - ssh -o BatchMode=yes "$FIRSTRESPONDER_HOST" "$CI_COMMIT_SHA"
+
+staging-ssh:
+  extends: .ssh_deploy
+  stage: staging
+  environment: {name: staging}
+  rules:
+    - if: $DEPLOY_TARGET == "ssh" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+production-ssh:
+  extends: .ssh_deploy
+  stage: production
+  environment: {name: production}
+  needs: [staging-ssh]
+  rules:
+    - if: $DEPLOY_TARGET == "ssh" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual                   # a person starts the production deploy
+      allow_failure: false
+
+# ---- deploy to AWS ECS / Fargate (DEPLOY_TARGET=ecs) ---------------------------------------------
+
+.aws:
+  id_tokens:
+    AWS_ID_TOKEN:
+      aud: sts.amazonaws.com
+  before_script:
+    - apk add -q --no-cache aws-cli git python3
+    # GitLab's OIDC token -> the deploy role. No AWS keys are stored in GitLab.
+    - printf '%s' "$AWS_ID_TOKEN" > /tmp/web-identity-token
+    - export AWS_WEB_IDENTITY_TOKEN_FILE=/tmp/web-identity-token AWS_ROLE_ARN="$AWS_DEPLOY_ROLE_ARN"
+    - export AWS_ROLE_SESSION_NAME="gitlab-$CI_PROJECT_ID-$CI_PIPELINE_ID" AWS_DEFAULT_REGION="$AWS_REGION"
+
+build-ecs:
+  extends: .aws
+  stage: build
+  image: docker:27
+  services: ["docker:27-dind"]
+  variables:
+    DOCKER_TLS_CERTDIR: /certs
+  environment: {name: build, action: prepare}
+  rules:
+    - if: $DEPLOY_TARGET == "ecs" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    - *fetch_firstresponder
+    - registry="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.$AWS_REGION.amazonaws.com"
+    - aws ecr get-login-password | docker login -u AWS --password-stdin "$registry"
+    - IMAGE="$registry/$ECR_REPOSITORY:config-$CI_COMMIT_SHA"
+    - docker build -q -t firstresponder-base:local .firstresponder
+    - docker build -f ecs/Dockerfile --build-arg BASE_IMAGE=firstresponder-base:local -t "$IMAGE" .
+    # Check settings and workflows, and run the workflow tests, inside the exact image.
+    - docker run --rm "$IMAGE" python -m firstresponder workflows check
+    - >-
+      tar -c -C workflow-tests . | docker run --rm -i "$IMAGE" sh -c
+      'mkdir -p /tmp/wt && tar -x -C /tmp/wt && python -m firstresponder workflows test /tmp/wt'
+    - docker push -q "$IMAGE"
+    - echo "IMAGE=$IMAGE" > build.env
+  artifacts:
+    reports:
+      dotenv: build.env
+
+.ecs_deploy:
+  extends: .aws
+  image: alpine:3.20
+  interruptible: false
+  resource_group: firstresponder-deploy
+  script:
+    - aws ecs describe-task-definition --task-definition "$ECS_TASK_FAMILY" --query taskDefinition > current.json
+    - python3 ci/render_task_definition.py current.json "$CONTAINER_NAME" "$IMAGE" > new.json
+    - arn=$(aws ecs register-task-definition --cli-input-json file://new.json --query taskDefinition.taskDefinitionArn --output text)
+    - echo "Deploying $IMAGE as $arn"
+    - aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" --task-definition "$arn" > /dev/null
+    - aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"
+    # "Stable" is also what a circuit-breaker rollback ends in: make sure the new revision is the one running.
+    - |
+      running=$(aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" \
+                --query 'services[0].deployments[?status==`PRIMARY`].taskDefinition | [0]' --output text)
+      if [ "$running" != "$arn" ]; then echo "ECS rolled back to $running: the new task did not start. See the service events and logs."; exit 1; fi
+
+staging-ecs:
+  extends: .ecs_deploy
+  stage: staging
+  environment: {name: staging}
+  needs: [build-ecs]
+  rules:
+    - if: $DEPLOY_TARGET == "ecs" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+production-ecs:
+  extends: .ecs_deploy
+  stage: production
+  environment: {name: production}
+  needs: [build-ecs, staging-ecs]
+  rules:
+    - if: $DEPLOY_TARGET == "ecs" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: false

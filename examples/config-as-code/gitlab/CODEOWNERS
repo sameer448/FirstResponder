@@ -1,0 +1,20 @@
+# .gitlab/CODEOWNERS in your config repository (GitLab).
+# With "Require approval from code owners" on the protected default branch
+# (GitLab Premium), a change needs approval from the owners of every section it
+# touches. On GitLab Free this file still names reviewers; enforce approvals
+# with a team agreement and the protected branch.
+
+[Settings]
+*                          @your-org/incident-response-leads
+
+[Workflows][2]
+/workflows/                @your-org/incident-response-leads @your-org/security-automation
+
+[Workflows that reach other systems]
+/workflows/int-*           @your-org/security-engineering
+
+[Pipeline]
+/.gitlab-ci.yml            @your-org/platform
+/ci/                       @your-org/platform
+/ops/                      @your-org/platform
+/ecs/                      @your-org/platform

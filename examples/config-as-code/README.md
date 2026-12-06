@@ -8,7 +8,13 @@ Copy these into your FirstResponder **config repository** (see
 | `github/workflows/validate.yml` | `.github/workflows/validate.yml` |
 | `github/workflows/deploy.yml` | `.github/workflows/deploy.yml` (deploy over SSH to a host running Docker Compose) |
 | `github/workflows/deploy-ecs.yml` | `.github/workflows/deploy-ecs.yml` (or this one: AWS ECS / Fargate; keep one of the two) |
-| `ecs/*` | `ecs/` (only with deploy-ecs.yml: the image, task definition, deploy role and setup steps) |
+| `ecs/*` | `ecs/` (only for ECS: the image, task definition, deploy role and setup steps) |
+| **GitLab instead of GitHub:** | |
+| `gitlab-ci.yml` | `.gitlab-ci.yml` (validation, impact comment, and SSH or ECS deploys) |
+| `ci/*.py` | `ci/` (the impact comment and the ECS task definition helper used by `.gitlab-ci.yml`) |
+| `gitlab/CODEOWNERS` | `.gitlab/CODEOWNERS` |
+| `gitlab/merge_request_templates/Default.md` | `.gitlab/merge_request_templates/Default.md` |
+| `ecs/gitlab-deploy-role-trust.json` | the deploy role's trust policy, when the repository is on GitLab |
 | `github/CODEOWNERS` | `.github/CODEOWNERS` |
 | `github/pull_request_template.md` | `.github/pull_request_template.md` |
 | `yamllint.yml` | `.yamllint.yml` |

@@ -649,7 +649,7 @@ restart loses nothing.
 required approvals, automatic validation, staged deploys with automatic
 rollback): see [docs/config-as-code.md](docs/config-as-code.md) and the starter
 files in [examples/config-as-code/](examples/config-as-code), including a
-deploy to AWS ECS (Fargate). Set `managed_by: {source: git, repository: ...}`
+deploy to AWS ECS (Fargate), for GitHub or GitLab. Set `managed_by: {source: git, repository: ...}`
 to make the settings pages read-only, so the pipeline is the only way in.
 
 Put `firstresponder.yaml` and your `workflows/` folder in a `config/`

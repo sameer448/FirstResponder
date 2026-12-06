@@ -1,0 +1,35 @@
+# The materiality decision: who is asked, and what happens with the answer.
+scenarios:
+  - name: A SEV1 data breach asks for the materiality decision
+    event: incident.declared
+    incident: {type: data_breach, severity: sev1}
+    expect:
+      includes: [request-materiality]
+      steps:
+        request-materiality:
+          actions: [incident.request_form]
+
+  - name: A material decision escalates to legal
+    event: form.submitted
+    event_data: {form: materiality, answers: {material: "Yes"}}
+    incident: {type: data_breach, severity: sev1, custom_fields: {material: "Yes"}}
+    expect:
+      runs: [material-escalation]
+      steps:
+        material-escalation:
+          actions: [slack.dm, slack.invite, incident.add_task, incident.add_note]
+          text_contains: "Form 8-K Item 1.05"
+
+  - name: A decision of not material does not escalate
+    event: form.submitted
+    event_data: {form: materiality, answers: {material: "No"}}
+    incident: {type: data_breach, severity: sev1, custom_fields: {material: "No"}}
+    expect:
+      excludes: [material-escalation]
+
+  - name: Other forms do not trigger the escalation
+    event: form.submitted
+    event_data: {form: handover}
+    incident: {type: data_breach, severity: sev1, custom_fields: {material: "Yes"}}
+    expect:
+      excludes: [material-escalation]
