@@ -11,7 +11,23 @@ workflows goes through a git repository and a CI/CD pipeline:
 
 It is written for the platform or security engineers who set the pipeline up,
 and for the incident leads who propose and review changes. Ready-to-use files
-are in [`examples/config-as-code/`](../examples/config-as-code).
+are in [`examples/config-as-code/`](../examples/config-as-code). If your team
+keeps a `firstresponder-config` template repository with these files already
+in place, start from it ("Use this template" on GitHub) and skip to 3.2.
+
+Set this in `firstresponder.yaml` so the pipeline is the only way to change
+settings:
+
+```yaml
+managed_by:
+  source: git
+  repository: https://github.com/your-org/firstresponder-config
+  branch: main
+```
+
+The web console then shows every settings page read-only, with a link to the
+repository, and refuses saves on the server. Users, API keys, incidents and
+the workflow editor's Check and Dry run keep working (section 7).
 
 ---
 
@@ -270,6 +286,20 @@ then, on the server:
    `HEALTH_URL`, for the web/API health check). If it does not, it **checks
    the previous commit out again, restarts, and fails the job**.
 
+**On AWS ECS (Fargate) instead of a host with SSH:**
+[`deploy-ecs.yml`](../examples/config-as-code/github/workflows/deploy-ecs.yml)
+builds FirstResponder at `FIRSTRESPONDER_REF`, bakes this repository's YAML
+into an image on top ([`ecs/Dockerfile`](../examples/config-as-code/ecs/Dockerfile)),
+runs `workflows check` and `workflows test` inside that exact image, pushes it
+to ECR, and rolls the staging service, then (after approval) the production
+service onto it, waiting until each is stable. AWS access is through GitHub's
+OIDC, so no AWS keys are stored in GitHub; a task that fails to start is rolled
+back by the ECS deployment circuit breaker. One-time AWS setup (RDS, Secrets
+Manager, ECR, task definition, a one-task service, the deploy role) is in
+[`ecs/README.md`](../examples/config-as-code/ecs/README.md). The baked-in
+files are read-only in the container, which suits `managed_by.source: git`;
+there is no server-side drift to check.
+
 **What a restart affects.** Socket Mode reconnects on its own. Reminders that
 are already scheduled live in Slack. The webhook queue, workflow history and
 the overdue-update scheduler are kept in the database. A slash command typed
@@ -374,9 +404,21 @@ Ask of every pull request:
 
 ## 7. Emergency changes and the web UI
 
-The web UI can still edit settings. Saves there are validated, applied at
-once and recorded under **Settings → Settings history** with who changed what.
-That is useful in an emergency, but it bypasses review, so under this model:
+**With `managed_by.source: git`** (recommended), the web console cannot change
+`firstresponder.yaml` or the workflows: every settings page shows a "Managed
+in git" banner and disabled controls, and the server refuses saves, deletes,
+enable/disable and restores, whoever sends them. What stays editable, because
+it is not in git: users and roles, API keys, and of course incidents. The
+workflow editor keeps **Check** and **Dry run**, which are handy for trying a
+change before opening the pull request. Emergency changes then go through an
+expedited pull request (one approver from the CODEOWNERS team), so they are
+still reviewed and recorded. Turning `managed_by` off is itself a change to
+`firstresponder.yaml`, so it also needs a pull request.
+
+**Without it** (`source: web`, the default), the web UI can still edit
+settings. Saves there are validated, applied at once and recorded under
+**Settings → Settings history** with who changed what. That is useful in an
+emergency, but it bypasses review, so under this model:
 
 - Limit the **admin** role to a few people as break-glass access. Responders
   and viewers cannot change settings.
@@ -422,13 +464,15 @@ That is useful in an emergency, but it bypasses review, so under this model:
 | `FAIL <scenario> - x ran, but the scenario does not expect it` | A change made a workflow fire where it did not before. Fix the condition, or update the scenario if the new behaviour is intended. |
 | `there is no workflow 'x' (renamed or removed?)` | A scenario refers to a workflow ID that no longer exists. |
 | `Missing environment variables ... PD_KEY (used by workflow page)` (deploy) | The change refers to a secret the server does not have. Add it to the server's environment and restart, then deploy again. |
-| Deploy stops with "Settings were changed on the server" | Someone saved in the web UI. See section 7. |
+| Deploy stops with "Settings were changed on the server" | Someone saved in the web UI. See section 7, and consider `managed_by.source: git`. |
+| "Managed in git: settings and workflows change through a pull request" | Expected with `managed_by.source: git`: change them through a pull request. |
 | Deploy rolled back: "did not report it was running" | FirstResponder failed to start with the new settings. The job log includes the service log. Most often a missing secret or a Slack app change (for example a new slash command that is not in the Slack app yet). |
 
 ## 11. Current limitations
 
-- **No read-only settings mode yet.** The web UI's settings pages stay
-  editable for admins, and the deploy script's drift check catches the result.
+- **Read-only mode needs a deploy to switch on.** `managed_by.source: git`
+  takes effect once the change is deployed; until then the deploy script's
+  drift check is what catches edits in the web UI.
 - **Settings apply on restart.** A pipeline deploy restarts the service (a few
   seconds), because FirstResponder does not watch its files for changes.
 - **Tests cover behaviour inside FirstResponder.** Workflow tests check which

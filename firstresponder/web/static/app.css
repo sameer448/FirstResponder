@@ -430,3 +430,6 @@ pre.out { background: var(--panel-2); border: 1px solid var(--border); padding: 
   .inc-band { margin: -24px -16px 20px; padding: 16px 16px 0; }
   .search { display: none; }
 }
+fieldset.ro { border: 0; padding: 0; margin: 0; min-width: 0; }
+fieldset.ro[disabled] .btn, fieldset.ro[disabled] input, fieldset.ro[disabled] select, fieldset.ro[disabled] textarea { opacity: .6; cursor: not-allowed; }
+.flash.managed a { margin-left: 6px; font-weight: 600; }

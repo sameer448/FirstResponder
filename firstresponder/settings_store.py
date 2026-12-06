@@ -101,8 +101,15 @@ class SettingsStore:
             self.repo.add_revision(target=target, actor="(file)", summary="Before the first edit from the web UI",
                                    content=current, at=self.clock())
 
+    def writable(self) -> None:
+        """Refuse every change from the web console when settings are managed in git."""
+        managed = self.runtime.config.managed_by
+        if managed.git:
+            raise ConfigError(managed.message)
+
     def save_text(self, text: str, actor: str, summary: str) -> list[str]:
         """Validate, write, apply and record a whole new config file."""
+        self.writable()
         if len(text.encode()) > MAX_FILE:
             raise ConfigError("The settings file is too large.")
         try:
@@ -163,6 +170,7 @@ class SettingsStore:
         return len(workflows)
 
     def save_workflow(self, name: str, text: str, actor: str, summary: str = "") -> int:
+        self.writable()
         path = self._workflow_path(name)
         if len(text.encode()) > MAX_FILE:
             raise ConfigError("That workflow file is too large.")
@@ -180,6 +188,7 @@ class SettingsStore:
         return count
 
     def delete_workflow(self, name: str, actor: str) -> None:
+        self.writable()
         path = self._workflow_path(name)
         with self._lock:
             if not path.is_file():
@@ -193,6 +202,7 @@ class SettingsStore:
 
     def set_workflow_enabled(self, name: str, workflow_id: str, enabled: bool, actor: str) -> None:
         """Flip enabled: on one workflow, keeping the rest of the file (and its comments) as is."""
+        self.writable()
         text = self.workflow_text(name)
         docs = list(_rt().load_all(text))
         found = False

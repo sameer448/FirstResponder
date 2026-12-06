@@ -166,6 +166,8 @@ def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None
         def choices(items):
             return [{"slug": c.slug, "name": c.name} for c in items]
         return {
+            "managed_by": {"source": service.config.managed_by.source,
+                           "repository": service.config.managed_by.repository},
             "incident_types": [{"slug": t.slug, "name": t.name} for t in config.incident_types],
             "severities": choices(config.severities),
             "statuses": choices(config.statuses),

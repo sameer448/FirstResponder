@@ -1,0 +1,145 @@
+# .github/workflows/deploy-ecs.yml in your config repository.
+# The AWS ECS (Fargate) alternative to deploy.yml (keep one of the two).
+#
+# After a merge to main it:
+#   1. builds FirstResponder at FIRSTRESPONDER_REF, then an image FROM it with this
+#      repository's firstresponder.yaml and workflows/ baked in (ecs/Dockerfile);
+#   2. checks the settings and workflows inside that exact image;
+#   3. pushes it to ECR, tagged with the commit;
+#   4. deploys it to staging, waits until the service is stable, then waits for an
+#      approver and does the same in production.
+# A task that does not start is rolled back by the ECS deployment circuit breaker
+# (enable it with rollback on both services; see ecs/README.md).
+#
+# AWS access uses GitHub's OIDC: no stored AWS keys. Repository/environment variables:
+#   AWS_REGION            e.g. us-east-1
+#   AWS_DEPLOY_ROLE_ARN   the role in ecs/github-deploy-role.json (per environment if accounts differ)
+#   ECR_REPOSITORY        e.g. firstresponder
+#   ECS_CLUSTER           per environment
+#   ECS_SERVICE           per environment
+#   ECS_TASK_FAMILY       per environment, e.g. firstresponder-staging
+name: Deploy FirstResponder config (ECS)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write              # GitHub OIDC -> AWS role
+
+concurrency:
+  group: firstresponder-deploy
+  cancel-in-progress: false
+
+env:
+  FIRSTRESPONDER_REPO: your-org/FirstResponder
+  FIRSTRESPONDER_REF: v0.9.0   # keep in step with validate.yml
+  CONTAINER_NAME: firstresponder
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    environment: build         # holds AWS_DEPLOY_ROLE_ARN for ECR pushes
+    timeout-minutes: 20
+    outputs:
+      image: ${{ steps.image.outputs.uri }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out FirstResponder ${{ env.FIRSTRESPONDER_REF }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.FIRSTRESPONDER_REPO }}
+          ref: ${{ env.FIRSTRESPONDER_REF }}
+          path: .firstresponder
+          token: ${{ secrets.FIRSTRESPONDER_REPO_TOKEN || github.token }}
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build
+        id: image
+        env:
+          URI: ${{ steps.ecr.outputs.registry }}/${{ vars.ECR_REPOSITORY }}:config-${{ github.sha }}
+        run: |
+          docker build -t firstresponder-base:local .firstresponder
+          docker build -f ecs/Dockerfile --build-arg BASE_IMAGE=firstresponder-base:local -t "$URI" .
+          echo "uri=$URI" >> "$GITHUB_OUTPUT"
+
+      - name: Check settings and workflows inside the image
+        run: docker run --rm "${{ steps.image.outputs.uri }}" python -m firstresponder workflows check
+
+      - name: Run workflow tests inside the image
+        run: |
+          docker run --rm -v "$PWD/workflow-tests:/config/workflow-tests:ro" \
+            "${{ steps.image.outputs.uri }}" python -m firstresponder workflows test
+
+      - name: Push
+        run: docker push "${{ steps.image.outputs.uri }}"
+
+  staging:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Current task definition
+        run: |
+          aws ecs describe-task-definition --task-definition "${{ vars.ECS_TASK_FAMILY }}" \
+            --query taskDefinition > task-definition.json
+      - id: render
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-definition.json
+          container-name: ${{ env.CONTAINER_NAME }}
+          image: ${{ needs.build.outputs.image }}
+      - name: Deploy and wait until stable
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render.outputs.task-definition }}
+          cluster: ${{ vars.ECS_CLUSTER }}
+          service: ${{ vars.ECS_SERVICE }}
+          wait-for-service-stability: true
+          wait-for-minutes: 15
+
+  production:
+    needs: [build, staging]
+    runs-on: ubuntu-latest
+    environment: production    # required reviewers: waits here for approval
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Current task definition
+        run: |
+          aws ecs describe-task-definition --task-definition "${{ vars.ECS_TASK_FAMILY }}" \
+            --query taskDefinition > task-definition.json
+      - id: render
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-definition.json
+          container-name: ${{ env.CONTAINER_NAME }}
+          image: ${{ needs.build.outputs.image }}
+      - name: Deploy and wait until stable
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render.outputs.task-definition }}
+          cluster: ${{ vars.ECS_CLUSTER }}
+          service: ${{ vars.ECS_SERVICE }}
+          wait-for-service-stability: true
+          wait-for-minutes: 15

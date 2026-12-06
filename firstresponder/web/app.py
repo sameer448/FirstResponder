@@ -220,6 +220,7 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
         html = env.get_template(template).render(
             request=request, view=view, user=view.user if view else None, csrf=view.session.csrf if view else "",
             config=cfg(), path=request.url.path, flashes=messages, secret=secret, now=clock(), nav_open=nav_open,
+            managed=cfg().managed_by if cfg().managed_by.git else None,
             **ctx)
         return HTMLResponse(html, status_code=status)
 
