@@ -28,7 +28,8 @@ FIELDS = [
     {"slug": "legal_contact", "name": "Legal contact", "type": "user", "forms": ["update", "resolve"]},
     {"slug": "ticket", "name": "Ticket", "type": "text", "show_on_pinned_message": False},
 ]
-FIELD_CONFIG = {**CONFIG, "custom_fields": FIELDS}
+FIELD_CONFIG = {**CONFIG, "custom_fields": FIELDS,
+                "connections": [{"name": "pager", "url": "https://pager.example.com", "secrets": ["PAGER_TOKEN"]}]}
 
 
 def cfg():

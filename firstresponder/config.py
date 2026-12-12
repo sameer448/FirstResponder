@@ -59,9 +59,29 @@ class WebhookTarget:
     secret_env: str
     events: tuple[str, ...] = ()  # empty: every event
     include_private: bool = False  # private incidents are not sent unless this is true
+    allow_private_network: bool = False  # may reach a private-network address (e.g. an internal SIEM)
 
     def wants(self, event_type: str) -> bool:
         return not self.events or event_type in self.events
+
+
+@dataclass(frozen=True)
+class Connection:
+    """An approved outbound destination for workflow steps: the only way a step
+    may send a secret. url is a base: requests must stay under it. secrets are
+    the environment variables steps using this connection may send. Without
+    allow_private_network, the address connected to must be on the public
+    internet (no private, loopback, link-local or cloud metadata addresses)."""
+
+    name: str
+    url: str
+    secrets: tuple[str, ...] = ()
+    allow_private_network: bool = False
+
+    def covers(self, url: str) -> bool:
+        """url is this connection's base URL, or below it (not merely sharing a prefix)."""
+        base = self.url.rstrip("/")
+        return url == base or url.startswith(base + "/") or url.startswith(base + "?")
 
 
 @dataclass(frozen=True)
@@ -306,6 +326,7 @@ class Config:
     zoom: ZoomSettings = field(default_factory=ZoomSettings)
     default_bookmarks: tuple[Link, ...] = ()
     webhooks: tuple[WebhookTarget, ...] = ()
+    connections: tuple[Connection, ...] = ()
     api: ApiSettings = field(default_factory=ApiSettings)
     web: WebSettings = field(default_factory=WebSettings)
     audit: AuditSettings = field(default_factory=AuditSettings)
@@ -315,6 +336,19 @@ class Config:
     runbooks: tuple[RunbookDef, ...] = ()
     forms: tuple[FormDef, ...] = ()
     form_layout: dict = field(default_factory=dict)   # "declare" | "update" | "resolve" -> FormLayout
+
+    def connection(self, name: str) -> "Connection | None":
+        return next((c for c in self.connections if c.name == name), None)
+
+    def own_secrets(self) -> frozenset[str]:
+        """Environment variables that hold FirstResponder's own secrets. No
+        workflow step and no connection may send them anywhere."""
+        names = {"SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "SLACK_SIGNING_SECRET", "DATABASE_URL", "POSTGRES_PASSWORD",
+                 "ZOOM_ACCOUNT_ID", "ZOOM_CLIENT_ID", "ZOOM_CLIENT_SECRET", self.ai.api_key_env}
+        names |= {w.secret_env for w in self.webhooks}
+        if self.web.sso:
+            names.add(self.web.sso.client_secret_env)
+        return frozenset(n for n in names if n)
 
     def runbook(self, runbook_id: str) -> "RunbookDef | None":
         return next((r for r in self.runbooks if r.id == runbook_id), None)
@@ -373,7 +407,7 @@ _TOP_KEYS = {
     "incident_types", "default_incident_type", "default_next_update_minutes", "reminder_minutes_before",
     "pin_kickoff_message", "zoom", "default_bookmarks", "webhooks", "api", "web", "custom_fields", "workflows_dir",
     "audit", "alert_sources", "update_overdue_minutes", "retrospectives", "ai", "forms", "form_layout",
-    "managed_by", "runbooks",
+    "managed_by", "runbooks", "connections",
 }
 _FIELD_KEYS = {"slug", "name", "type", "forms", "required", "options", "description", "show_when",
                "show_on_pinned_message"}
@@ -492,25 +526,67 @@ def _webhooks(raw) -> tuple[WebhookTarget, ...]:
     for i, item in enumerate(_list(raw, "webhooks")):
         where = f"webhooks[{i}]"
         item = _mapping(item, where)
-        unknown = set(item) - {"name", "url", "secret_env", "events", "include_private"}
+        unknown = set(item) - {"name", "url", "secret_env", "events", "include_private", "allow_private_network"}
         if unknown:
             raise ConfigError(f"{where}: unknown keys {sorted(unknown)}")
         name = slugify(str(item.get("name") or ""))
         url = str(item.get("url") or "").strip()
         secret_env = str(item.get("secret_env") or "")
+        private_net = item.get("allow_private_network", False)
+        if not isinstance(private_net, bool):
+            raise ConfigError(f"{where}.allow_private_network must be true or false")
         if not name:
             raise ConfigError(f"{where} needs a name")
-        if not (url.startswith("https://") or _LOCAL_HTTP.match(url)):
-            raise ConfigError(f"{where}.url must use https:// (plain http is only allowed for localhost)")
+        if not url.startswith("https://") and not (private_net and url.startswith("http://")):
+            raise ConfigError(f"{where}.url must use https:// (plain http only with allow_private_network: true, "
+                              "for a service on your own network)")
         if not _ENV_NAME.match(secret_env):
             raise ConfigError(f"{where}.secret_env must name an environment variable, e.g. WEBHOOK_SIEM_SECRET")
         events = tuple(str(e) for e in _list(item.get("events"), f"{where}.events"))
         bad = [e for e in events if e not in EVENT_TYPES]
         if bad:
             raise ConfigError(f"{where}.events: unknown event types {bad}; known: {list(EVENT_TYPES)}")
-        out.append(WebhookTarget(name, url, secret_env, events, bool(item.get("include_private", False))))
+        out.append(WebhookTarget(name, url, secret_env, events, bool(item.get("include_private", False)), private_net))
     if len({w.name for w in out}) != len(out):
         raise ConfigError("webhooks have two entries with the same name")
+    return tuple(out)
+
+
+_CONNECTION_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+
+
+def _connections(raw) -> tuple[Connection, ...]:
+    from urllib.parse import urlsplit
+
+    out = []
+    for i, item in enumerate(_list(raw, "connections")):
+        where = f"connections[{i}]"
+        item = _mapping(item, where)
+        unknown = set(item) - {"name", "url", "secrets", "allow_private_network"}
+        if unknown:
+            raise ConfigError(f"{where}: unknown keys {sorted(unknown)}")
+        name = str(item.get("name") or "")
+        if not _CONNECTION_NAME.match(name):
+            raise ConfigError(f"{where}.name must be 1-40 lowercase letters, numbers or hyphens")
+        where = f"connections.{name}"
+        private_net = item.get("allow_private_network", False)
+        if not isinstance(private_net, bool):
+            raise ConfigError(f"{where}.allow_private_network must be true or false")
+        url = str(item.get("url") or "").strip().rstrip("/")
+        parts = urlsplit(url)
+        if parts.scheme not in ("https", "http") or not parts.hostname or parts.username or parts.password \
+                or parts.query or parts.fragment or "{" in url:
+            raise ConfigError(f"{where}.url must be a plain base URL such as https://siem.example.com/api "
+                              "(no credentials, query or templates)")
+        if parts.scheme == "http" and not private_net:
+            raise ConfigError(f"{where}.url must use https:// (plain http only with allow_private_network: true)")
+        names = tuple(str(n) for n in _list(item.get("secrets"), f"{where}.secrets"))
+        bad = [n for n in names if not _ENV_NAME.match(n)]
+        if bad:
+            raise ConfigError(f"{where}.secrets must be environment variable names; not {bad}")
+        out.append(Connection(name, url, names, private_net))
+    if len({c.name for c in out}) != len(out):
+        raise ConfigError("connections: two connections have the same name")
     return tuple(out)
 
 
@@ -1046,7 +1122,7 @@ def parse_config(data) -> Config:
     severities = _choices(data.get("severities"), "severities", DEFAULT_SEVERITIES)
     custom = _custom_fields(data.get("custom_fields"), types, severities)
     roles = _choices(data.get("roles"), "roles", DEFAULT_ROLES)
-    return Config(
+    config = Config(
         slash_command=command,
         identifier_prefix=str(data.get("identifier_prefix", "IR")).strip() or "IR",
         channel_prefix=str(channel.get("prefix", "ir")),
@@ -1070,6 +1146,7 @@ def parse_config(data) -> Config:
         ),
         default_bookmarks=_links(data.get("default_bookmarks"), "default_bookmarks"),
         webhooks=_webhooks(data.get("webhooks")),
+        connections=_connections(data.get("connections")),
         api=_api(data.get("api")),
         web=_web(data.get("web")),
         audit=_audit(data.get("audit")),
@@ -1084,6 +1161,13 @@ def parse_config(data) -> Config:
         custom_fields=custom,
         workflows_dir=str(data.get("workflows_dir") or "workflows"),
     )
+    own = config.own_secrets()
+    for conn in config.connections:
+        clash = sorted(set(conn.secrets) & own)
+        if clash:
+            raise ConfigError(f"connections.{conn.name}.secrets: {clash} hold FirstResponder's own credentials and "
+                              "can never be sent by a workflow")
+    return config
 
 
 def load_config(path: str) -> Config:

@@ -45,15 +45,16 @@ def verify(secret: str, timestamp: str, body: bytes, signature: str, *, now: flo
 
 class WebhookDispatcher:
     def __init__(self, repo, targets: dict[str, tuple[str, str]], *, session=None,
-                 clock: Callable[[], datetime] | None = None, timeout: float = 10.0):
-        """targets: webhook name -> (url, secret)."""
-        if session is None:
-            import requests
+                 clock: Callable[[], datetime] | None = None, timeout: float = 10.0, private=()):
+        """targets: webhook name -> (url, secret). private: names of webhooks allowed
+        to reach a private-network address; every other one must be on the public internet."""
+        from .outbound import guarded_session
 
-            session = requests.Session()
         self.repo = repo
         self.targets = targets
-        self.session = session
+        self.private = set(private)
+        self.session = session if session is not None else guarded_session()
+        self.session_private = session if session is not None else guarded_session(allow_private_network=True)
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.timeout = timeout
         self._stop = threading.Event()
@@ -85,7 +86,8 @@ class WebhookDispatcher:
             "X-FirstResponder-Signature": sign(secret, timestamp, body),
         }
         try:
-            resp = self.session.post(url, data=body, headers=headers, timeout=self.timeout, allow_redirects=False)
+            session = self.session_private if delivery.webhook in self.private else self.session
+            resp = session.post(url, data=body, headers=headers, timeout=self.timeout, allow_redirects=False)
             ok, error = 200 <= resp.status_code < 300, f"HTTP {resp.status_code}"
         except Exception as exc:  # network errors, timeouts
             ok, error = False, f"{type(exc).__name__}: {exc}"

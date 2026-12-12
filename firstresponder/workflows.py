@@ -70,7 +70,6 @@ _ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 _SLACK_USER = re.compile(r"^[UW][A-Z0-9]{2,}$")
 _SLACK_CHANNEL = re.compile(r"^[CG][A-Z0-9]{5,}$")
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
-_LOCAL_HTTP = re.compile(r"^http://(localhost|127\.0\.0\.1)(:\d+)?(/|$)")
 
 
 class WorkflowError(ConfigError):
@@ -443,6 +442,7 @@ def _jira(engine, ctx, params, incident_id):
     import base64
 
     base = str(params["base_url"]).rstrip("/")
+    _, session = _destination(engine, params, base) if params.get("connection") else (None, engine.session)
     auth = base64.b64encode(f"{_secret(engine, params['email_env'])}:{_secret(engine, params['token_env'])}"
                             .encode()).decode()
     issue = {
@@ -453,7 +453,7 @@ def _jira(engine, ctx, params, incident_id):
     }
     if params.get("labels"):
         issue["labels"] = [str(label) for label in params["labels"]]
-    resp = engine.session.post(f"{base}/rest/api/3/issue", json={"fields": issue}, timeout=15,
+    resp = session.post(f"{base}/rest/api/3/issue", json={"fields": issue}, timeout=15,
                                allow_redirects=False, headers={"Authorization": f"Basic {auth}",
                                                                "Accept": "application/json",
                                                                "User-Agent": "FirstResponder-Workflows/1"})
@@ -585,13 +585,30 @@ def _request_form(engine, ctx, params, incident_id):
     return f"requested {params['form']} (request {req.id})"
 
 
+def _destination(engine, params, url: str):
+    """The connection a step uses (if any) and the session to send with. The URL
+    must stay under the connection's base; without one it must be https."""
+    name = params.get("connection")
+    if not name:
+        if not url.startswith("https://"):
+            raise StepError("url must use https://")
+        return None, engine.session
+    conn = engine.service.config.connection(name)
+    if conn is None:
+        raise StepError(f"there is no connection {name!r}")
+    if not conn.covers(url):
+        raise StepError(f"url {url!r} is not under connection {name} ({conn.url})")
+    return conn, (engine.session_private if conn.allow_private_network else engine.session)
+
+
 def _http(engine, ctx, params, incident_id):
-    url = render(PLAIN_TEMPLATES, params["url"], ctx)
-    if not (str(url).startswith("https://") or _LOCAL_HTTP.match(str(url))):
-        raise StepError("url must use https://")
+    url = str(render(PLAIN_TEMPLATES, params["url"], ctx))
+    conn, session = _destination(engine, params, url)
     headers = {"User-Agent": "FirstResponder-Workflows/1"}
     headers.update({k: str(v) for k, v in render(PLAIN_TEMPLATES, params.get("headers") or {}, ctx).items()})
     for header, env_name in (params.get("headers_from_env") or {}).items():
+        if conn is None or env_name not in conn.secrets:   # also checked when the workflow loads
+            raise StepError(f"{env_name} may only be sent through a connection that lists it")
         secret = engine.env.get(env_name)
         if not secret:
             raise StepError(f"environment variable {env_name} is not set")
@@ -601,7 +618,7 @@ def _http(engine, ctx, params, incident_id):
         kwargs["json"] = render(PLAIN_TEMPLATES, params["json"], ctx)
     elif "body" in params:
         kwargs["data"] = str(render(PLAIN_TEMPLATES, params["body"], ctx)).encode()
-    resp = engine.session.request(params.get("method", "POST"), url, **kwargs)
+    resp = session.request(params.get("method", "POST"), url, **kwargs)
     _check_status(resp, tuple(range(200, 300)))
     return f"HTTP {resp.status_code}"
 
@@ -626,9 +643,10 @@ ACTIONS: dict[str, Action] = {
     "pagerduty.event": Action(("routing_key_env",), ("summary", "severity", "event_action", "dedup_key", "source"),
                               _pagerduty, repeat_safe=True),   # the dedup key de-duplicates
     "jira.create_issue": Action(("base_url", "project", "summary", "email_env", "token_env"),
-                                ("issue_type", "description", "labels", "post_link", "save_to_field"), _jira),
+                                ("issue_type", "description", "labels", "post_link", "save_to_field", "connection"),
+                                _jira),
     "http.request": Action(("url",), ("method", "headers", "headers_from_env", "json", "body", "timeout",
-                                      "safe_to_repeat"), _http),
+                                      "safe_to_repeat", "connection"), _http),
 }
 
 
@@ -711,6 +729,13 @@ def _validate_step(raw, where: str, config: Config) -> Step:
     if unknown:
         raise WorkflowError(f"{where} ({action}): unknown keys {unknown}")
     _check_templates(raw, where)
+    own = config.own_secrets()
+    used = [str(v) for k, v in raw.items() if k.endswith("_env")]
+    used += [str(v) for v in (raw.get("headers_from_env") or {}).values()]
+    clash = sorted(set(used) & own)
+    if clash:
+        raise WorkflowError(f"{where}: {clash} hold FirstResponder's own credentials and can never be sent by a "
+                            "workflow")
 
     if action == "slack.post_message":
         channel = raw.get("channel", "incident")
@@ -738,11 +763,20 @@ def _validate_step(raw, where: str, config: Config) -> Step:
         if raw.get("event_action", "trigger") == "trigger" and "summary" not in raw:
             raise WorkflowError(f"{where} (pagerduty.event): a trigger needs a summary")
     if action == "jira.create_issue":
-        if not str(raw["base_url"]).startswith("https://"):
-            raise WorkflowError(f"{where}.base_url must use https://, e.g. https://yourcompany.atlassian.net")
+        base = str(raw["base_url"]).rstrip("/")
         for key in ("email_env", "token_env"):
             if not _ENV_NAME.match(str(raw[key])):
                 raise WorkflowError(f"{where}.{key} must name an environment variable")
+        if raw.get("connection"):
+            conn = _connection_for(raw, where, config)
+            if not conn.covers(base):
+                raise WorkflowError(f"{where}.base_url must be under connection {conn.name} ({conn.url})")
+            missing = [str(raw[k]) for k in ("email_env", "token_env") if str(raw[k]) not in conn.secrets]
+            if missing:
+                raise WorkflowError(f"{where}: connection {conn.name} does not list {missing} under secrets")
+        elif not _ATLASSIAN.match(base):
+            raise WorkflowError(f"{where}.base_url must be https://<your-site>.atlassian.net (Jira Cloud); for any "
+                                "other address, add a connection that lists the Jira secrets and name it here")
         if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,9}", str(raw["project"])):
             raise WorkflowError(f"{where}.project must be a Jira project key such as SEC")
         if raw.get("save_to_field") and config.custom_field(raw["save_to_field"]) is None:
@@ -796,8 +830,22 @@ def _validate_step(raw, where: str, config: Config) -> Step:
         raise WorkflowError(f"{where}: unknown role {raw['role']!r}")
     if action == "http.request":
         url = str(raw["url"])
-        if not (url.startswith("https://") or _LOCAL_HTTP.match(url) or url.startswith("{{")):
-            raise WorkflowError(f"{where}.url must use https:// (plain http only for localhost)")
+        conn = _connection_for(raw, where, config) if raw.get("connection") else None
+        if conn is not None:
+            # Templates may fill in the path, never the host: the fixed part must sit under the base URL.
+            fixed = url.split("{", 1)[0]
+            if not (conn.covers(url) or fixed.startswith(conn.url.rstrip("/") + "/")):
+                raise WorkflowError(f"{where}.url must start with connection {conn.name}'s url ({conn.url}/...)")
+        elif not url.startswith("https://"):
+            raise WorkflowError(f"{where}.url must be a fixed https:// address (plain http, or an address taken "
+                                "from a template, needs a connection)")
+        secrets_sent = [str(n) for n in (raw.get("headers_from_env") or {}).values()]
+        if secrets_sent and conn is None:
+            raise WorkflowError(f"{where}: headers_from_env sends secrets, so name a connection "
+                                "(connections: in firstresponder.yaml) that lists them")
+        not_listed = [n for n in secrets_sent if conn is not None and n not in conn.secrets]
+        if not_listed:
+            raise WorkflowError(f"{where}: connection {conn.name} does not list {not_listed} under secrets")
         if str(raw.get("method", "POST")).upper() not in ("GET", "POST", "PUT", "PATCH", "DELETE"):
             raise WorkflowError(f"{where}.method must be GET, POST, PUT, PATCH or DELETE")
         raw["method"] = str(raw.get("method", "POST")).upper()
@@ -812,6 +860,18 @@ def _validate_step(raw, where: str, config: Config) -> Step:
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 1 <= timeout <= 30:
             raise WorkflowError(f"{where}.timeout must be 1-30 seconds")
     return Step(action, raw, name, continue_on_error, retries)
+
+
+_ATLASSIAN = re.compile(r"^https://[a-z0-9][a-z0-9-]*\.atlassian\.net$")
+
+
+def _connection_for(raw, where: str, config: Config):
+    conn = config.connection(str(raw["connection"]))
+    if conn is None:
+        names = [c.name for c in config.connections]
+        raise WorkflowError(f"{where}: there is no connection {raw['connection']!r} "
+                            f"(define it under connections:; defined: {names or 'none'})")
+    return conn
 
 
 def _validate_rule(raw, where: str, config: Config) -> Rule:
@@ -984,14 +1044,14 @@ class WorkflowEngine:
     def __init__(self, *, workflows, service, session=None, submit: Callable | None = None,
                  clock: Callable[[], datetime] | None = None, env=None, workers: int = 4,
                  jitter: Callable[[], float] | None = None):
-        if session is None:
-            import requests
+        from .outbound import guarded_session
 
-            session = requests.Session()
+        # Public internet only; connections with allow_private_network use session_private.
+        self.session = session if session is not None else guarded_session()
+        self.session_private = session if session is not None else guarded_session(allow_private_network=True)
         self.workflows = tuple(workflows)
         self.service = service
         self.repo = service.repo
-        self.session = session
         self.env = os.environ if env is None else env
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.jitter = jitter or (lambda: random.uniform(0.8, 1.2))
@@ -1108,8 +1168,8 @@ class WorkflowEngine:
         ctx = run.context or {}
         entries = [dict(e) for e in (run.steps or [])]
         # Each run gets its own scope, so concurrent runs never share an actor.
-        scope = SimpleNamespace(service=self.service, session=self.session, env=self.env,
-                                actor=ACTOR_PREFIX + run.workflow_id)
+        scope = SimpleNamespace(service=self.service, session=self.session, session_private=self.session_private,
+                                env=self.env, actor=ACTOR_PREFIX + run.workflow_id)
         i, failed = run.next_step, False
         while i < len(steps):
             if self._stop.is_set():  # shutting down: hand the run back, it resumes at this step

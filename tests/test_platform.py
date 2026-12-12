@@ -216,8 +216,10 @@ class WebhookConfigTest(unittest.TestCase):
     def test_validation(self):
         good = {"name": "siem", "url": "https://x.example.com", "secret_env": "SIEM_SECRET"}
         self.assertEqual(parse_config({"webhooks": [good]}).webhook_routes("incident.resolved"), ["siem"])
-        self.assertEqual(len(parse_config({"webhooks": [{**good, "url": "http://localhost:9000/h"}]}).webhooks), 1)
-        for bad in ({**good, "url": "http://x.example.com"}, {**good, "secret_env": "lower"},
+        local = {**good, "url": "http://localhost:9000/h", "allow_private_network": True}
+        self.assertTrue(parse_config({"webhooks": [local]}).webhooks[0].allow_private_network)
+        for bad in ({**good, "url": "http://x.example.com"}, {**good, "url": "http://localhost:9000/h"},
+                    {**good, "secret_env": "lower"},
                     {**good, "events": ["incident.exploded"]}, {**good, "secret": "inline"}):
             with self.subTest(bad=bad), self.assertRaises(ConfigError):
                 parse_config({"webhooks": [bad]})
