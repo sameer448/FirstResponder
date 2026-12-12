@@ -31,6 +31,8 @@ Apache-2.0 licensed.
 | [docs/config-as-code.md](docs/config-as-code.md) | Managing settings and workflows in git, with CI/CD |
 | [docs/architecture.md](docs/architecture.md) | How it works inside, for people changing the code |
 | [docs/implementation-review.md](docs/implementation-review.md) | What is verified, and the open points |
+| [SECURITY.md](SECURITY.md) | Reporting a vulnerability, and what FirstResponder protects |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Developing and contributing |
 
 ## Commands
 
@@ -142,7 +144,9 @@ py -3.12 -m venv .venv                                   # python3.12 -m venv .v
 .venv\Scripts\python -m firstresponder
 ```
 
-**With Docker** (data in a volume, SQLite)
+**With Docker** (data in a volume, SQLite). `docker-compose.yml` builds the
+image; to use the published one instead, replace `build: .` with
+`image: ghcr.io/sameer448/firstresponder:0.12`.
 
 ```
 mkdir config

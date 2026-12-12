@@ -1,6 +1,6 @@
 # FirstResponder architecture
 
-How FirstResponder 0.11.0 works inside, module by module, for people changing
+How FirstResponder 0.12.0 works inside, module by module, for people changing
 the code. [implementation-review.md](implementation-review.md) gives the
 overview, what has been verified and the open questions; the
 [README](../README.md) covers using it; [CHANGELOG.md](../CHANGELOG.md) lists
@@ -132,7 +132,7 @@ form.requested  form.submitted  runbook.attached
 | `incident_roles` | (`incident_id`, `role_slug`) → `user_id` |
 | `events` | `type`, `incident_id`, `actor`, `data` (JSON with the incident snapshot), `occurred_at`, `dispatched_at` (when the workflow engine queued its runs) |
 | `webhook_deliveries` | `event_id`, `webhook`, `status` (pending, delivered, failed), `attempts`, `next_attempt_at`, `last_error` |
-| `workflow_runs` | `workflow_id`, `trigger`, `event_id`, `incident_id`, `actor`, `status` (queued, running, succeeded, partial, failed, needs_attention, interrupted), `steps` (JSON log), `started_at` (queued at), `finished_at`, `definition` and `context` (pinned at queue time), `next_step`, `available_at` (retry backoff), `lease_owner`, `lease_until`, `once_key`; unique (`event_id`, `workflow_id`) and `once_key` |
+| `workflow_runs` | `workflow_id`, `trigger`, `event_id`, `incident_id`, `actor`, `status` (queued, running, succeeded, partial, failed, needs_attention, cancelled, interrupted), `steps` (JSON log), `started_at` (queued at), `finished_at`, `definition` and `context` (pinned at queue time), `next_step`, `available_at` (retry backoff), `lease_owner`, `lease_until`, `once_key`; unique (`event_id`, `workflow_id`) and `once_key` |
 | `tasks` | `incident_id`, `title`, `assignee`, `due_at`, `created_by`, `created_at`, `done_by`, `done_at`, `runbook` (indexed), `section` |
 | `api_keys` | `name`, `prefix`, `key_hash` (SHA-256), `can_write`, `can_read_private`, `last_used_at`, `revoked_at` |
 | `users` | `username`, `password_hash` (scrypt), `role`, `disabled`, `email`, `sso_subject` (issuer\|sub, unique), `slack_user_id`, `last_login_at` |
@@ -254,6 +254,18 @@ steps:
   and the run `needs_attention`, with a note in the timeline and the
   channel. `resolve(run, retry|skip|stop, actor)` records the decision from
   the web UI or the API.
+- **Cancelling:**
+  - A worker cancels a run (status `cancelled`, `once_key` freed) when its
+    workflow is no longer enabled, checked before every step.
+  - It also cancels a run that was queued while the incident was open, when
+    a retry or resume finds the incident resolved.
+  - `cancel_switched_off` (in the maintenance sweep) cancels waiting runs of
+    disabled or removed workflows.
+  - `cancel(run, actor)` cancels a queued or needs-attention run from the web
+    UI or the API.
+- **Crash loops:** recovery stops repeating a safe step once it has been
+  interrupted on every attempt up to its retry limit, and marks the run
+  `needs_attention` instead.
 - **Stopping:** `stop()` makes workers hand runs back as `queued` at the
   current step after the step in progress finishes.
 - **`once_per_incident`:** satisfied by any earlier run that did not fail.
@@ -281,10 +293,27 @@ steps:
 | `opsgenie.alert` | `api_key_env` → `alert_action`, `message`, `alias`, `priority`, `description`, `responders`, `tags`, `note`, `region` | `GenieKey` auth; US or EU host; acknowledge and close by alias; expects HTTP 202 |
 | `jira.create_issue` | `base_url`, `project`, `summary`, `email_env`, `token_env` → … | REST v3 with ADF description; checks the returned key's format before posting it |
 | `linear.create_issue` | `api_key_env`, `team_id` (UUID), `title` → … | GraphQL `issueCreate`; `lin_api_` keys sent as is, others as `Bearer`; checks the key and that the URL is on `linear.app` |
-| `http.request` | `url` → `method`, `headers`, `headers_from_env`, `json`, `body`, `timeout`, `safe_to_repeat` | https only (plain http only for localhost); no redirects; non-2xx is a failure; 429 and 5xx raise `TransientError` |
+| `http.request` | `url` → `connection`, `method`, `headers`, `headers_from_env`, `json`, `body`, `timeout`, `safe_to_repeat` | A fixed https URL, or one under its connection (templates fill the path only); secrets only those the connection lists; no redirects; non-2xx is a failure; 429 and 5xx raise `TransientError` |
 
 - **Secrets:** always named by environment variable (`*_env`) and read when
   the step runs. `workflows check --require-secrets` checks that they are set.
+  No step may name `Config.own_secrets()` (the Slack tokens, `DATABASE_URL`,
+  `POSTGRES_PASSWORD`, Zoom, the AI key, the SSO and webhook secrets).
+- **Connections (`Config.connections`)** are the only way to send a secret:
+  - `http.request` with `headers_from_env` must name one that lists them;
+  - `jira.create_issue` needs one for any base URL other than
+    `https://<site>.atlassian.net`;
+  - `Connection.covers(url)` keeps requests under the base URL, with a
+    boundary check, so `/api-evil` does not match `/api`.
+- **Destinations (`outbound.py`):** the engine's and the webhook
+  dispatcher's sessions come from `guarded_session()`.
+  - Their connection classes check `sock.getpeername()` right after
+    connecting, before TLS or any byte is sent.
+  - They refuse any address that is not globally routable (`ipaddress`
+    `is_global`, IPv4-mapped forms unwrapped), raising `BlockedDestination`.
+  - A connection or webhook with `allow_private_network` uses an unguarded
+    session instead.
+  - `trust_env` is off, so proxies from the environment are not used.
 - **Shared helper:** `_announce_issue` (Jira and Linear) posts the link,
   bookmarks it, and optionally saves the key into a custom field.
 - **Status checks:** `_check_status` turns HTTP 429 and 5xx into
@@ -492,6 +521,7 @@ Authentication is `Authorization: Bearer fr_…`.
 | `POST /api/v1/alerts/{source}` | write (202) |
 | `GET /api/v1/workflow_runs/{id}` | read |
 | `POST /api/v1/workflow_runs/{id}/resolve` (`retry`, `skip` or `stop`) | write (409 if the run is not waiting) |
+| `POST /api/v1/workflow_runs/{id}/cancel` | write (409 unless the run is queued or needs attention) |
 
 `POST /api/v1/incidents` accepts `"drill": true`, and incident objects carry
 `"drill"`.
@@ -513,9 +543,12 @@ Authentication is `Authorization: Bearer fr_…`.
   sign-ins within 15 minutes, that account name is locked from that address.
 - **SSO (`sso.py`):** OIDC authorization code flow.
   - PKCE (S256), a `state` bound to the browser by a cookie, and a `nonce`.
-  - The ID token is read from the token endpoint response over verified TLS;
-    issuer, audience, expiry and nonce are checked, but the signature is not
-    (see the review file).
+  - The ID token's signature is verified with PyJWT against the provider's
+    JWKS (`jwks_uri` from discovery, cached an hour; an unknown `kid`
+    triggers a refetch at most once a minute, for key rotation). Only
+    asymmetric algorithms the provider advertises are accepted.
+  - Issuer, audience (and `azp`), expiry, `iat`, `nbf` and nonce are then
+    checked.
   - Only verified emails are accepted.
   - Users are matched by `issuer|sub` only. On first sign-in, an account is
     created with `sso.default_role`, or `admin` if the email is listed in
@@ -589,7 +622,14 @@ python -m firstresponder user list | passwd NAME [--generate] | disable NAME | e
 
 ## 9. Tests
 
-- 268 tests in `tests/`, run with `python -m unittest` from the repo root.
+- 293 tests in `tests/`, run with `python -m unittest` from the repo root.
+- **CI (`.github/workflows/ci.yml`):**
+  - the tests;
+  - `tests/test_postgres.py` against a `postgres:17` service (skipped
+    locally unless `FIRSTRESPONDER_TEST_POSTGRES_URL` is set);
+  - Docker image checks;
+  - on `v*` tags, a multi-arch image published to
+    `ghcr.io/<owner>/firstresponder`.
 - **Fakes (`tests/fakes.py`):**
   - Slack client: records every call and can be told to fail;
   - HTTP session for the outbound actions;
@@ -609,7 +649,10 @@ python -m firstresponder user list | passwd NAME [--generate] | disable NAME | e
   - `test_metrics_runbooks`: metrics, runbooks, Opsgenie, Linear, CSV safety;
   - `test_durable_runs`: queueing, retries, recovery, fencing, decisions, the
     migration;
-  - `test_onboarding`: starter packs, setup, doctor, drills.
+  - `test_onboarding`: starter packs, setup, doctor, drills;
+  - `test_outbound`: addresses, connections, the connect-time guard with a
+    real local server, webhooks;
+  - `test_postgres`: the durable-run guarantees on PostgreSQL.
 - Tests that call `main()` must patch `load_dotenv` and set
   `FIRSTRESPONDER_CONFIG` and `DATABASE_URL` to a temporary folder; otherwise
   they read a real `.env` and start a real bot.
