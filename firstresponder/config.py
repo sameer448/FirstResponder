@@ -39,6 +39,7 @@ class IncidentType:
     invite_groups: tuple[str, ...] = ()
     bookmarks: tuple[Link, ...] = ()
     zoom: bool = True
+    private: bool = False  # incidents of this type are always private
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,7 @@ class WebhookTarget:
     url: str
     secret_env: str
     events: tuple[str, ...] = ()  # empty: every event
+    include_private: bool = False  # private incidents are not sent unless this is true
 
     def wants(self, event_type: str) -> bool:
         return not self.events or event_type in self.events
@@ -70,12 +72,53 @@ class ApiSettings:
 
 
 @dataclass(frozen=True)
+class SsoSettings:
+    """Single sign-on with OpenID Connect. provider "slack" is Sign in with Slack."""
+
+    provider: str = "oidc"           # slack | oidc
+    issuer: str = ""                 # https://slack.com, https://login.microsoftonline.com/<tenant>/v2.0, ...
+    client_id: str = ""
+    client_secret_env: str = "SSO_CLIENT_SECRET"
+    scopes: tuple[str, ...] = ("openid", "email", "profile")
+    allowed_domains: tuple[str, ...] = ()   # email domains allowed to sign in; empty: any verified email
+    default_role: str = "viewer"            # role for people signing in for the first time
+    admins: tuple[str, ...] = ()            # emails that are always admin
+    label: str = "Sign in with SSO"
+
+
+@dataclass(frozen=True)
 class WebSettings:
     """The web UI. It is served on the API's host and port."""
 
     enabled: bool = False
     public_url: str | None = None  # e.g. https://firstresponder.example.com; used for links from Slack
     session_hours: int = 12
+    sso: SsoSettings | None = None
+    password_login: bool = True  # local accounts; keep on for break-glass access
+
+
+@dataclass(frozen=True)
+class AuditSettings:
+    file: str | None = None        # also append JSON lines here (relative to this config file), for a SIEM
+    log_views: bool = True         # record who opened which incident
+
+
+@dataclass(frozen=True)
+class AlertSource:
+    """Alerts POSTed to /api/v1/alerts/<name> become incidents. Every text
+    value is a template over the alert (the JSON body, as `alert`)."""
+
+    name: str
+    lead: str                       # Slack user ID (or a template giving one)
+    type: str                       # incident type slug (or template)
+    severity: str                   # severity slug (or template)
+    title: str = "{{ alert.title or alert.name or 'Alert' }}"
+    summary: str = ""
+    dedup_key: str = ""             # same key while an incident is open: add to it instead of declaring again
+    declare_when: str = ""          # template; empty means always. Falsy (false, no, 0, empty): ignore the alert
+    resolve_when: str = ""          # template; truthy: the source says it is resolved
+    auto_resolve: bool = False      # resolve the incident when resolve_when holds (else just note it)
+    private: bool = False
 
 
 DEFAULT_SEVERITIES = (
@@ -128,6 +171,9 @@ class Config:
     webhooks: tuple[WebhookTarget, ...] = ()
     api: ApiSettings = field(default_factory=ApiSettings)
     web: WebSettings = field(default_factory=WebSettings)
+    audit: AuditSettings = field(default_factory=AuditSettings)
+    alert_sources: tuple[AlertSource, ...] = ()
+    update_overdue_minutes: int = 5  # incident.update_overdue fires this long after a missed update
     custom_fields: tuple = ()  # tuple[fields.FieldDef, ...]
     workflows_dir: str = "workflows"  # relative to this config file
 
@@ -138,8 +184,11 @@ class Config:
     def has_conditional_fields(self) -> bool:
         return any(f.conditional for f in self.custom_fields)
 
-    def webhook_routes(self, event_type: str) -> list[str]:
-        return [w.name for w in self.webhooks if w.wants(event_type)]
+    def webhook_routes(self, event_type: str, private: bool = False) -> list[str]:
+        return [w.name for w in self.webhooks if w.wants(event_type) and (w.include_private or not private)]
+
+    def alert_source(self, name: str) -> AlertSource | None:
+        return next((a for a in self.alert_sources if a.name == name), None)
 
     @property
     def tz(self) -> ZoneInfo:
@@ -171,6 +220,7 @@ _TOP_KEYS = {
     "slash_command", "identifier_prefix", "channel", "announce_channel", "severities", "statuses", "roles",
     "incident_types", "default_incident_type", "default_next_update_minutes", "reminder_minutes_before",
     "pin_kickoff_message", "zoom", "default_bookmarks", "webhooks", "api", "web", "custom_fields", "workflows_dir",
+    "audit", "alert_sources", "update_overdue_minutes",
 }
 _FIELD_KEYS = {"slug", "name", "type", "forms", "required", "options", "description", "show_when",
                "show_on_pinned_message"}
@@ -289,7 +339,7 @@ def _webhooks(raw) -> tuple[WebhookTarget, ...]:
     for i, item in enumerate(_list(raw, "webhooks")):
         where = f"webhooks[{i}]"
         item = _mapping(item, where)
-        unknown = set(item) - {"name", "url", "secret_env", "events"}
+        unknown = set(item) - {"name", "url", "secret_env", "events", "include_private"}
         if unknown:
             raise ConfigError(f"{where}: unknown keys {sorted(unknown)}")
         name = slugify(str(item.get("name") or ""))
@@ -305,25 +355,126 @@ def _webhooks(raw) -> tuple[WebhookTarget, ...]:
         bad = [e for e in events if e not in EVENT_TYPES]
         if bad:
             raise ConfigError(f"{where}.events: unknown event types {bad}; known: {list(EVENT_TYPES)}")
-        out.append(WebhookTarget(name, url, secret_env, events))
+        out.append(WebhookTarget(name, url, secret_env, events, bool(item.get("include_private", False))))
     if len({w.name for w in out}) != len(out):
         raise ConfigError("webhooks have two entries with the same name")
     return tuple(out)
 
 
+_SSO_KEYS = {"provider", "issuer", "client_id", "client_secret_env", "scopes", "allowed_domains", "default_role",
+             "admins", "label"}
+
+
+def _sso(raw, public_url: str | None) -> SsoSettings | None:
+    if raw is None:
+        return None
+    raw = _mapping(raw, "web.sso")
+    unknown = set(raw) - _SSO_KEYS
+    if unknown:
+        raise ConfigError(f"web.sso: unknown keys {sorted(unknown)}")
+    provider = str(raw.get("provider", "oidc"))
+    if provider not in ("slack", "oidc"):
+        raise ConfigError("web.sso.provider must be slack or oidc")
+    issuer = str(raw.get("issuer") or ("https://slack.com" if provider == "slack" else "")).rstrip("/")
+    if not issuer.startswith("https://"):
+        raise ConfigError("web.sso.issuer must be an https:// URL (your identity provider)")
+    client_id = str(raw.get("client_id") or "").strip()
+    if not client_id:
+        raise ConfigError("web.sso.client_id is required")
+    secret_env = str(raw.get("client_secret_env") or "SSO_CLIENT_SECRET")
+    if not _ENV_NAME.match(secret_env):
+        raise ConfigError("web.sso.client_secret_env must name an environment variable")
+    if not public_url:
+        raise ConfigError("web.sso needs web.public_url (the sign-in callback is <public_url>/auth/callback)")
+    role = str(raw.get("default_role", "viewer"))
+    if role not in ("viewer", "responder", "admin"):
+        raise ConfigError("web.sso.default_role must be viewer, responder or admin")
+    scopes = tuple(str(s) for s in _list(raw.get("scopes"), "web.sso.scopes")) or ("openid", "email", "profile")
+    if "openid" not in scopes:
+        raise ConfigError("web.sso.scopes must include openid")
+    return SsoSettings(
+        provider=provider, issuer=issuer, client_id=client_id, client_secret_env=secret_env, scopes=scopes,
+        allowed_domains=tuple(str(d).lower().lstrip("@") for d in _list(raw.get("allowed_domains"), "web.sso")),
+        default_role=role, admins=tuple(str(e).lower() for e in _list(raw.get("admins"), "web.sso.admins")),
+        label=str(raw.get("label") or ("Sign in with Slack" if provider == "slack" else "Sign in with SSO")),
+    )
+
+
 def _web(raw) -> WebSettings:
     raw = _mapping(raw, "web")
-    unknown = set(raw) - {"enabled", "public_url", "session_hours"}
+    unknown = set(raw) - {"enabled", "public_url", "session_hours", "sso", "password_login"}
     if unknown:
         raise ConfigError(f"web: unknown keys {sorted(unknown)}")
     url = str(raw.get("public_url") or "").strip().rstrip("/") or None
     if url and not (url.startswith("https://") or _LOCAL_HTTP.match(url + "/")):
         raise ConfigError("web.public_url must use https:// (plain http is only allowed for localhost)")
+    sso = _sso(raw.get("sso"), url)
+    password_login = bool(raw.get("password_login", True))
+    if not password_login and sso is None:
+        raise ConfigError("web.password_login can only be turned off when web.sso is set up")
     return WebSettings(
         enabled=bool(raw.get("enabled", False)),
         public_url=url,
         session_hours=_int(raw.get("session_hours"), "web.session_hours", 12, 1),
+        sso=sso,
+        password_login=password_login,
     )
+
+
+def _audit(raw) -> AuditSettings:
+    raw = _mapping(raw, "audit")
+    unknown = set(raw) - {"file", "log_views"}
+    if unknown:
+        raise ConfigError(f"audit: unknown keys {sorted(unknown)}")
+    file = str(raw.get("file") or "").strip() or None
+    if file and (file.startswith(("/", "\\")) or ":" in file or ".." in file.replace("\\", "/").split("/")
+                 or not file.endswith((".jsonl", ".log"))):
+        raise ConfigError("audit.file must be a file name next to this config, ending in .jsonl or .log")
+    return AuditSettings(file=file,
+                         log_views=bool(raw.get("log_views", True)))
+
+
+_ALERT_KEYS = {"name", "lead", "type", "severity", "title", "summary", "dedup_key", "declare_when", "resolve_when",
+               "auto_resolve", "private"}
+
+
+def _alert_sources(raw, types, severities) -> tuple[AlertSource, ...]:
+    from jinja2 import TemplateSyntaxError
+    from jinja2.sandbox import SandboxedEnvironment
+
+    env = SandboxedEnvironment()
+    out = []
+    for i, item in enumerate(_list(raw, "alert_sources")):
+        item = _mapping(item, f"alert_sources[{i}]")
+        unknown = set(item) - _ALERT_KEYS
+        if unknown:
+            raise ConfigError(f"alert_sources[{i}]: unknown keys {sorted(unknown)}")
+        name = slugify(str(item.get("name") or ""))
+        where = f"alert_sources.{name or i}"
+        if not name:
+            raise ConfigError(f"{where} needs a name (it becomes /api/v1/alerts/<name>)")
+        for key in ("lead", "type", "severity"):
+            if not item.get(key):
+                raise ConfigError(f"{where}.{key} is required")
+        values = {k: str(item[k]) for k in _ALERT_KEYS - {"name", "auto_resolve", "private"} if item.get(k) is not None}
+        for key, text in values.items():
+            try:
+                env.parse(text)
+            except TemplateSyntaxError as exc:
+                raise ConfigError(f"{where}.{key}: template error: {exc}") from None
+        if "{" not in values["type"] and slugify(values["type"]) not in {t.slug for t in types}:
+            raise ConfigError(f"{where}.type {values['type']!r} is not one of incident_types")
+        if "{" not in values["severity"] and values["severity"] not in {s.slug for s in severities}:
+            raise ConfigError(f"{where}.severity {values['severity']!r} is not one of severities")
+        if "{" not in values["lead"] and not _SLACK_USER_ID.match(values["lead"]):
+            raise ConfigError(f"{where}.lead must be a Slack user ID (U...)")
+        if "{" not in values["type"]:
+            values["type"] = slugify(values["type"])
+        out.append(AlertSource(name=name, auto_resolve=bool(item.get("auto_resolve", False)),
+                               private=bool(item.get("private", False)), **values))
+    if len({a.name for a in out}) != len(out):
+        raise ConfigError("alert_sources has two sources with the same name")
+    return tuple(out)
 
 
 def _api(raw) -> ApiSettings:
@@ -336,7 +487,7 @@ def _api(raw) -> ApiSettings:
         host=str(raw.get("host", "127.0.0.1")),
         port=_int(raw.get("port"), "api.port", 8080, 1),
     )
-_TYPE_KEYS = {"name", "channel_slug", "invite_users", "invite_groups", "bookmarks", "zoom"}
+_TYPE_KEYS = {"name", "channel_slug", "invite_users", "invite_groups", "bookmarks", "zoom", "private"}
 _SLACK_USER_ID = re.compile(r"^[UW][A-Z0-9]{5,}$")
 _SLACK_CHANNEL_ID = re.compile(r"^[CG][A-Z0-9]{5,}$")
 _EMOJI = re.compile(r"^:[a-z0-9_+'-]{1,60}:$")
@@ -441,6 +592,7 @@ def _types(raw) -> tuple[IncidentType, ...]:
                 invite_groups=tuple(str(g).strip().lstrip("@") for g in _list(spec.get("invite_groups"), f"{where}.invite_groups")),
                 bookmarks=_links(spec.get("bookmarks"), f"{where}.bookmarks"),
                 zoom=bool(spec.get("zoom", True)),
+                private=bool(spec.get("private", False)),
             )
         )
     if not out:
@@ -513,6 +665,9 @@ def parse_config(data) -> Config:
         webhooks=_webhooks(data.get("webhooks")),
         api=_api(data.get("api")),
         web=_web(data.get("web")),
+        audit=_audit(data.get("audit")),
+        alert_sources=_alert_sources(data.get("alert_sources"), types, severities),
+        update_overdue_minutes=_int(data.get("update_overdue_minutes"), "update_overdue_minutes", 5, 0),
         custom_fields=_custom_fields(data.get("custom_fields"), types, severities),
         workflows_dir=str(data.get("workflows_dir") or "workflows"),
     )

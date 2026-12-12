@@ -1,0 +1,19 @@
+# On resolve, open a Jira issue for the retrospective and save its key on the incident.
+# Needs JIRA_EMAIL and JIRA_API_TOKEN in .env, and a text custom field called jira_issue.
+id: jira-retro-ticket
+name: Open a Jira issue for the retrospective
+enabled: false
+triggers: [incident.resolved]
+steps:
+  - action: jira.create_issue
+    base_url: https://yourcompany.atlassian.net
+    project: SEC
+    issue_type: Task
+    summary: "Retrospective: {{ incident.identifier }} {{ incident.name }}"
+    description: |
+      Incident {{ incident.identifier }} ({{ incident.severity.name }}) was resolved.
+      Resolution: {{ incident.resolution }}
+    labels: [incident-retro]
+    email_env: JIRA_EMAIL
+    token_env: JIRA_API_TOKEN
+    save_to_field: jira_issue

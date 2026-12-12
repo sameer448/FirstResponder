@@ -7,7 +7,7 @@
   <div>
     <div class="muted"><a href="/incidents">Incidents</a> / <code>{{ ident(inc) }}</code></div>
     <h1>{{ inc.name }}</h1>
-    <div class="actions">{{ sev(inc.severity_slug) }} {{ status(inc) }}
+    <div class="actions">{{ sev(inc.severity_slug) }} {{ status(inc) }}{% if inc.is_private %} <span class="badge warn">Private</span>{% endif %}
       <span class="badge plain">{{ type_name(inc.type_slug) }}</span>
       <span class="muted small">Declared {{ inc.created_at | local }} · open {{ dur(inc.created_at, inc.resolved_at) }}</span></div>
   </div>

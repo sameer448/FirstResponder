@@ -1,0 +1,17 @@
+# When a SEV1's update is overdue, page the incident commander rotation in PagerDuty.
+# Needs PAGERDUTY_IC_KEY (an Events API v2 integration key) in .env.
+id: sev1-update-overdue-page
+name: Page the incident commander when a SEV1 update is overdue
+enabled: false
+triggers: [incident.update_overdue]
+when:
+  rules:
+    - {field: incident.severity, is: sev1}
+steps:
+  - action: pagerduty.event
+    routing_key_env: PAGERDUTY_IC_KEY
+    summary: "{{ incident.identifier }} (SEV1) has had no update for {{ event.data.minutes_late }} minutes"
+    severity: critical
+    dedup_key: "{{ incident.identifier }}-overdue"
+  - action: slack.post_message
+    text: ":rotating_light: Paged the incident commander: the update for {{ incident.identifier }} is overdue."

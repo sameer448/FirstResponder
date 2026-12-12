@@ -205,3 +205,5 @@ pre.md { white-space: pre-wrap; background: var(--panel-2); padding: 16px; borde
 .mt { margin-top: 18px; }
 .mb { margin-bottom: 8px; }
 .pad { padding: 16px 20px 0; }
+.btn.wide { width: 100%; justify-content: center; padding: 10px 14px; }
+.or { text-align: center; color: var(--muted); font-size: 12px; margin: 16px 0 12px; }

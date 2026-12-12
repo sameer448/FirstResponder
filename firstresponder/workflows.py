@@ -53,7 +53,8 @@ from .config import Config, ConfigError
 log = logging.getLogger(__name__)
 
 MANUAL = "manual"
-TRIGGERS = ev.EVENT_TYPES + (MANUAL,)
+SCHEDULE = "schedule"
+TRIGGERS = ev.EVENT_TYPES + (MANUAL, SCHEDULE)
 ACTOR_PREFIX = "workflow:"
 OPERATORS = ("is", "is_not", "contains_any", "contains_all", "contains_none", "is_set", "gt", "gte", "lt", "lte")
 _ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
@@ -309,6 +310,91 @@ def _add_task(engine, ctx, params, incident_id):
     return f"task {task.id}"
 
 
+PAGERDUTY_URL = "https://events.pagerduty.com/v2/enqueue"
+PD_SEVERITIES = ("critical", "error", "warning", "info")
+_JIRA_KEY = re.compile(r"^[A-Z][A-Z0-9_]+-\d+$")
+
+
+def _secret(engine, name: str) -> str:
+    value = engine.env.get(name)
+    if not value:
+        raise StepError(f"environment variable {name} is not set")
+    return value
+
+
+def _pagerduty(engine, ctx, params, incident_id):
+    """PagerDuty Events API v2: trigger, acknowledge or resolve an alert (pages per your PagerDuty rules)."""
+    action = params.get("event_action", "trigger")
+    body = {
+        "routing_key": _secret(engine, params["routing_key_env"]),
+        "event_action": action,
+        "dedup_key": str(render(PLAIN_TEMPLATES, params.get("dedup_key", "{{ incident.identifier }}"), ctx))[:255],
+    }
+    if action == "trigger":
+        severity = str(render(PLAIN_TEMPLATES, params.get("severity", "critical"), ctx)).strip().lower()
+        if severity not in PD_SEVERITIES:
+            raise StepError(f"severity must be one of {', '.join(PD_SEVERITIES)} (got {severity!r})")
+        body["payload"] = {
+            "summary": str(render(PLAIN_TEMPLATES, params["summary"], ctx))[:1024],
+            "source": str(render(PLAIN_TEMPLATES, params.get("source", "FirstResponder"), ctx))[:255],
+            "severity": severity,
+            "custom_details": {"incident": (ctx.get("incident") or {}).get("identifier")},
+        }
+        url = engine.service.web_url(engine.service.repo.get(incident_id)) if incident_id else None
+        if url:
+            body["links"] = [{"href": url, "text": "FirstResponder incident"}]
+    resp = engine.session.post(PAGERDUTY_URL, json=body, timeout=10, allow_redirects=False,
+                               headers={"User-Agent": "FirstResponder-Workflows/1"})
+    if resp.status_code not in (200, 202):
+        raise StepError(f"PagerDuty answered HTTP {resp.status_code}")
+    return f"PagerDuty {action} ({body['dedup_key']})"
+
+
+def _adf(text: str) -> dict:
+    """Plain text as an Atlassian Document (one paragraph per line)."""
+    paragraphs = [{"type": "paragraph", "content": [{"type": "text", "text": line}]}
+                  for line in str(text).splitlines() if line.strip()]
+    return {"type": "doc", "version": 1, "content": paragraphs or [{"type": "paragraph", "content": []}]}
+
+
+def _jira(engine, ctx, params, incident_id):
+    """Create a Jira Cloud issue; post the link in the channel and bookmark it."""
+    import base64
+
+    base = str(params["base_url"]).rstrip("/")
+    auth = base64.b64encode(f"{_secret(engine, params['email_env'])}:{_secret(engine, params['token_env'])}"
+                            .encode()).decode()
+    issue = {
+        "project": {"key": params["project"]},
+        "issuetype": {"name": params.get("issue_type", "Task")},
+        "summary": str(render(PLAIN_TEMPLATES, params["summary"], ctx)).replace("\n", " ")[:250],
+        "description": _adf(render(PLAIN_TEMPLATES, params.get("description", ""), ctx)),
+    }
+    if params.get("labels"):
+        issue["labels"] = [str(label) for label in params["labels"]]
+    resp = engine.session.post(f"{base}/rest/api/3/issue", json={"fields": issue}, timeout=15,
+                               allow_redirects=False, headers={"Authorization": f"Basic {auth}",
+                                                               "Accept": "application/json",
+                                                               "User-Agent": "FirstResponder-Workflows/1"})
+    if resp.status_code != 201:
+        raise StepError(f"Jira answered HTTP {resp.status_code}")
+    key = str((resp.json() or {}).get("key", ""))
+    if not _JIRA_KEY.match(key):
+        raise StepError("Jira did not return an issue key")
+    link = f"{base}/browse/{key}"
+    inc = engine.service.repo.get(incident_id) if incident_id else None
+    if params.get("post_link", True) and inc and inc.channel_id:
+        engine.service.slack.chat_postMessage(channel=inc.channel_id,
+                                              text=f":ticket: Jira issue <{link}|{key}> created.")
+        try:
+            engine.service.slack.bookmarks_add(channel_id=inc.channel_id, title=f"Jira {key}", type="link", link=link)
+        except Exception:
+            pass
+    if params.get("save_to_field") and inc:
+        engine.service.set_field(incident_id, params["save_to_field"], key, engine.actor)
+    return f"created {key}"
+
+
 def _http(engine, ctx, params, incident_id):
     url = render(PLAIN_TEMPLATES, params["url"], ctx)
     if not (str(url).startswith("https://") or _LOCAL_HTTP.match(str(url))):
@@ -340,11 +426,41 @@ ACTIONS: dict[str, Action] = {
     "incident.set_field": Action(("field", "value"), (), _set_field),
     "incident.assign_role": Action(("role", "user"), (), _assign_role),
     "incident.add_task": Action(("title",), ("assignee", "due_in_hours"), _add_task),
+    "pagerduty.event": Action(("routing_key_env",), ("summary", "severity", "event_action", "dedup_key", "source"),
+                              _pagerduty),
+    "jira.create_issue": Action(("base_url", "project", "summary", "email_env", "token_env"),
+                                ("issue_type", "description", "labels", "post_link", "save_to_field"), _jira),
     "http.request": Action(("url",), ("method", "headers", "headers_from_env", "json", "body", "timeout"), _http),
 }
 
 
 # ---- definitions ----------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Schedule:
+    """For triggers: [schedule]. While the incident is open, run every N
+    minutes, or once N minutes after the anchor (declare or the last update;
+    a new update re-arms it)."""
+
+    every_minutes: int | None = None
+    after_minutes: int | None = None
+    since: str = "declared"  # declared | last_update
+
+
+def _parse_schedule(raw, where: str) -> Schedule:
+    if not isinstance(raw, dict) or set(raw) - {"every_minutes", "after_minutes", "since"}:
+        raise WorkflowError(f"{where}.schedule takes every_minutes or after_minutes, and since")
+    every, after = raw.get("every_minutes"), raw.get("after_minutes")
+    if (every is None) == (after is None):
+        raise WorkflowError(f"{where}.schedule needs exactly one of every_minutes and after_minutes")
+    value = every if every is not None else after
+    if isinstance(value, bool) or not isinstance(value, int) or not 5 <= value <= 7 * 24 * 60:
+        raise WorkflowError(f"{where}.schedule: minutes must be a whole number from 5 to 10080")
+    since = raw.get("since", "declared")
+    if since not in ("declared", "last_update"):
+        raise WorkflowError(f"{where}.schedule.since must be declared or last_update")
+    return Schedule(every_minutes=every, after_minutes=after, since=since)
+
 
 @dataclass(frozen=True)
 class Step:
@@ -366,6 +482,7 @@ class Workflow:
     enabled: bool = True
     once_per_incident: bool = False  # skip if it already ran (and did not fail) on this incident
     source: str = ""
+    schedule: "Schedule | None" = None
 
 
 def _validate_step(raw, where: str, config: Config) -> Step:
@@ -397,6 +514,23 @@ def _validate_step(raw, where: str, config: Config) -> Step:
     for key in ("users", "groups"):
         if key in raw and not isinstance(raw[key], list):
             raise WorkflowError(f"{where}.{key} must be a list")
+    if action == "pagerduty.event":
+        if not _ENV_NAME.match(str(raw["routing_key_env"])):
+            raise WorkflowError(f"{where}.routing_key_env must name an environment variable")
+        if raw.get("event_action", "trigger") not in ("trigger", "acknowledge", "resolve"):
+            raise WorkflowError(f"{where}.event_action must be trigger, acknowledge or resolve")
+        if raw.get("event_action", "trigger") == "trigger" and "summary" not in raw:
+            raise WorkflowError(f"{where} (pagerduty.event): a trigger needs a summary")
+    if action == "jira.create_issue":
+        if not str(raw["base_url"]).startswith("https://"):
+            raise WorkflowError(f"{where}.base_url must use https://, e.g. https://yourcompany.atlassian.net")
+        for key in ("email_env", "token_env"):
+            if not _ENV_NAME.match(str(raw[key])):
+                raise WorkflowError(f"{where}.{key} must name an environment variable")
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,9}", str(raw["project"])):
+            raise WorkflowError(f"{where}.project must be a Jira project key such as SEC")
+        if raw.get("save_to_field") and config.custom_field(raw["save_to_field"]) is None:
+            raise WorkflowError(f"{where}: there is no custom field {raw['save_to_field']!r}")
     if action == "incident.add_task" and "due_in_hours" in raw:
         hours = raw["due_in_hours"]
         if isinstance(hours, bool) or not isinstance(hours, (int, float)) or not 0 < hours <= 24 * 365:
@@ -462,7 +596,8 @@ def parse_workflow(raw, config: Config, source: str = "") -> Workflow:
         raise WorkflowError(f"{where} must be a mapping")
     if True in raw or "on" in raw:
         raise WorkflowError(f"{where}: use 'triggers:' (YAML reads a bare 'on:' key as true)")
-    unknown = set(raw) - {"id", "name", "description", "enabled", "once_per_incident", "triggers", "when", "steps"}
+    unknown = set(raw) - {"id", "name", "description", "enabled", "once_per_incident", "triggers", "when", "steps",
+                          "schedule"}
     if unknown:
         raise WorkflowError(f"{where}: unknown keys {sorted(unknown)}")
     if isinstance(raw.get("id"), bool):
@@ -496,9 +631,14 @@ def parse_workflow(raw, config: Config, source: str = "") -> Workflow:
     once = raw.get("once_per_incident", False)
     if not isinstance(enabled, bool) or not isinstance(once, bool):
         raise WorkflowError(f"{where}: enabled and once_per_incident must be true or false")
+    schedule = None
+    if SCHEDULE in triggers:
+        schedule = _parse_schedule(raw.get("schedule"), where)
+    elif "schedule" in raw:
+        raise WorkflowError(f"{where}: schedule only applies with triggers: [schedule]")
     return Workflow(id=wid, name=str(raw.get("name") or wid), triggers=tuple(triggers), steps=steps, match=match,
                     rules=rules, description=str(raw.get("description") or ""), enabled=enabled,
-                    once_per_incident=once, source=source)
+                    once_per_incident=once, source=source, schedule=schedule)
 
 
 def load_workflows(directory: Path, config: Config) -> tuple[Workflow, ...]:
@@ -566,6 +706,19 @@ class WorkflowEngine:
             if conditions_hold(wf.match, wf.rules, ctx) and not self._already_ran(wf, payload["incident"]["id"]):
                 self.submit(self._run, wf, ctx, payload["type"], payload.get("id"), payload["incident"]["id"],
                             payload.get("actor"))
+
+    def run_scheduled(self, wf: Workflow, incident_id: int) -> bool:
+        """Called by the scheduler when a scheduled workflow is due. Runs inline
+        (the scheduler has its own thread). True if it ran."""
+        inc = self.repo.get(incident_id)
+        if inc is None or not inc.is_open:
+            return False
+        incident = ev.incident_dict(inc, self.service.config, self.repo.roles(inc.id))
+        ctx = self.context(incident, {"type": SCHEDULE, "actor": "scheduler", "data": {}}, wf)
+        if not conditions_hold(wf.match, wf.rules, ctx) or self._already_ran(wf, inc.id):
+            return False
+        self._run(wf, ctx, SCHEDULE, None, inc.id, "scheduler")
+        return True
 
     def _already_ran(self, wf: Workflow, incident_id: int) -> bool:
         if not wf.once_per_incident:

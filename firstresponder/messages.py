@@ -142,19 +142,20 @@ def kickoff_message(*, incident_id, identifier, name, type_name, severity_name, 
                     declared_by, summary, current_status, next_steps, next_update, zoom_url, command,
                     roles=(), resolved_after: str | None = None, details=(), severity_emoji: str = ":red_circle:",
                     status_emoji: str = ":mag:", created_at: datetime | None = None, tasks: tuple[int, int] = (0, 0),
-                    update_count: int = 0, web_url: str | None = None) -> tuple[str, list[dict]]:
+                    update_count: int = 0, web_url: str | None = None,
+                    private: bool = False) -> tuple[str, list[dict]]:
     """The pinned message at the top of the incident channel. It is edited in
     place after every update, role change and task change, so it always shows
     the current state."""
     resolved = resolved_after is not None
-    title = f"{identifier}: {name}"
+    title = f"{identifier}: {escape(name)}"  # also the notification text, which Slack parses
     icon = ":white_check_mark:" if resolved else severity_emoji
     declared = (f"Declared {slack_date(created_at)} by {mention(declared_by)}" if created_at
                 else f"Declared by {mention(declared_by)}")
     blocks = [
-        _header(f"{icon} {title}"),
+        _header(f"{icon} {identifier}: {name}"),  # plain_text: shown as typed, never parsed
         _context(f"{severity_emoji} *{escape(severity_name)}*", f"{status_emoji} *{escape(status_name)}*",
-                 f":label: {escape(type_name)}", declared),
+                 f":label: {escape(type_name)}", ":lock: *Private*" if private else "", declared),
     ]
     if resolved:
         blocks.append(_section(f":checkered_flag: *Resolved* after {resolved_after}."))
@@ -275,6 +276,11 @@ def announce_message(identifier: str, type_name: str, severity_name: str, severi
     ]
 
 
+def overdue_text(identifier: str, lead_id: str | None, due: datetime, command: str) -> str:
+    return (f":warning: The update for {identifier} was due {slack_date(due, '{time}')} and is overdue. "
+            f"{mention(lead_id)}, post one with `{command} update` or the *Post update* button.")
+
+
 def announce_resolved_text(identifier: str, took: timedelta) -> str:
     return f":white_check_mark: {identifier} resolved after {duration(took)}."
 
@@ -284,7 +290,7 @@ def announce_resolved_text(identifier: str, took: timedelta) -> str:
 TIMELINE_ICONS = {
     "declared": ":rotating_light:", "update": ":mega:", "lead": ":crown:", "roles": ":busts_in_silhouette:",
     "note": ":memo:", "field": ":pencil2:", "task": ":ballot_box_with_check:", "task_done": ":white_check_mark:",
-    "resolved": ":checkered_flag:", "error": ":warning:",
+    "resolved": ":checkered_flag:", "error": ":warning:", "overdue": ":hourglass:", "alert": ":bell:",
 }
 
 
@@ -316,7 +322,7 @@ def task_line(task) -> str:
 
 
 def task_created_message(identifier: str, task, actor: str) -> tuple[str, list[dict]]:
-    text = f"New task on {identifier}: {task.title}"
+    text = f"New task on {identifier}: {escape(task.title)}"
     return text, [_section(f":ballot_box_with_check: *New task* from {mention(actor)}\n{task_line(task)}")]
 
 

@@ -21,6 +21,9 @@ ACTION = "value"
 B_NAME, B_SUMMARY, B_TYPE, B_SEVERITY, B_STATUS = "name", "summary", "incident_type", "severity", "status"
 B_CURRENT, B_NEXT, B_UPDATE, B_RESOLUTION = "current_status", "next_steps", "next_update", "resolution"
 TEXT_LIMIT = 2000
+B_PRIVATE = "private"
+PRIVATE_OPTION = {"text": {"type": "mrkdwn", "text": ":lock: *Private incident*"}, "value": "private",
+                  "description": {"type": "plain_text", "text": "Only the people in the channel and admins see it"}}
 
 
 def _option(label: str, value: str) -> dict:
@@ -102,6 +105,8 @@ def build_declare(config: Config, *, type_slug: str | None, next_update_default:
         _input(B_NEXT, "Next steps", _text(multiline=True), hint="One point per line."),
         _input(B_UPDATE, "Next update", _when(next_update_default)),
         *_field_blocks(config, "declare", type_slug, severity_slug, {}, answers or {}),
+        _input(B_PRIVATE, "Visibility", {"type": "checkboxes", "options": [PRIVATE_OPTION]}, optional=True,
+               hint="Private incidents stay off the dashboard, announcements, webhooks and most API keys."),
     ])
 
 
@@ -258,6 +263,7 @@ class Declaration:
     next_steps: str
     next_update: datetime
     custom_fields: dict = field(default_factory=dict)  # final values
+    private: bool = False
 
 
 @dataclass(frozen=True)
@@ -317,8 +323,9 @@ def parse_declare(values: dict, config: Config, now: datetime) -> tuple[Declarat
         errors.update(field_errors)
     if errors:
         return None, errors
+    private = any(o.get("value") == "private" for o in v._get(B_PRIVATE).get("selected_options") or [])
     return Declaration(name, v.text(B_SUMMARY), v.choice(B_TYPE), v.choice(B_SEVERITY),
-                       v.text(B_CURRENT), v.text(B_NEXT), when, custom), {}
+                       v.text(B_CURRENT), v.text(B_NEXT), when, custom, private), {}
 
 
 def parse_update(values: dict, config: Config, now: datetime, inc: Incident) -> tuple[Update | None, dict]:

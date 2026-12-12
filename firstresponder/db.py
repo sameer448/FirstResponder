@@ -36,6 +36,7 @@ class Incident(Base):
     update_count: Mapped[int] = mapped_column(Integer, default=0)
     resolution: Mapped[str] = mapped_column(Text, default="")
     custom_fields: Mapped[dict] = mapped_column(JSON, default=dict)
+    is_private: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -115,6 +116,7 @@ class ApiKey(Base):
     prefix: Mapped[str] = mapped_column(String(16), unique=True)
     key_hash: Mapped[str] = mapped_column(String(64))
     can_write: Mapped[bool] = mapped_column(Boolean, default=False)
+    can_read_private: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -150,6 +152,9 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(255))
     role: Mapped[str] = mapped_column(String(16))
     disabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    email: Mapped[str | None] = mapped_column(String(254), nullable=True, index=True)
+    sso_subject: Mapped[str | None] = mapped_column(String(255), nullable=True, unique=True)  # issuer|sub
+    slack_user_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -183,6 +188,36 @@ def _utc(value: datetime | None) -> datetime | None:
     if value is not None and value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value
+
+
+class AuditEntry(Base):
+    """Who did or saw what: sign-ins, incident views, exports, settings and API calls."""
+
+    __tablename__ = "audit_log"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    actor: Mapped[str] = mapped_column(String(128), index=True)
+    action: Mapped[str] = mapped_column(String(64), index=True)
+    target: Mapped[str] = mapped_column(String(200), default="")
+    ip: Mapped[str] = mapped_column(String(64), default="")
+    outcome: Mapped[str] = mapped_column(String(16), default="ok")  # ok | denied | failed
+    detail: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class Alert(Base):
+    """An alert received from a monitoring tool, and what was done with it."""
+
+    __tablename__ = "alerts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    source: Mapped[str] = mapped_column(String(64), index=True)
+    dedup_key: Mapped[str] = mapped_column(String(255), default="", index=True)
+    incident_id: Mapped[int | None] = mapped_column(ForeignKey("incidents.id"), nullable=True, index=True)
+    action: Mapped[str] = mapped_column(String(32))  # declared | grouped | resolved | ignored | failed
+    detail: Mapped[str] = mapped_column(Text, default="")
+    payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
 def _fix_task(task: Task | None) -> Task | None:
@@ -366,9 +401,11 @@ class Repository:
 
     # ---- API keys ---------------------------------------------------------------
 
-    def add_api_key(self, *, name: str, prefix: str, key_hash: str, can_write: bool, at: datetime) -> ApiKey:
+    def add_api_key(self, *, name: str, prefix: str, key_hash: str, can_write: bool, at: datetime,
+                    can_read_private: bool = False) -> ApiKey:
         with self._session.begin() as s:
-            key = ApiKey(name=name, prefix=prefix, key_hash=key_hash, can_write=can_write, created_at=at)
+            key = ApiKey(name=name, prefix=prefix, key_hash=key_hash, can_write=can_write, created_at=at,
+                         can_read_private=can_read_private)
             s.add(key)
         return key
 
@@ -522,3 +559,114 @@ class Repository:
         if rev is not None:
             rev.at = _utc(rev.at)
         return rev
+
+    def user_by_sso(self, subject: str) -> User | None:
+        with self._session() as s:
+            return s.scalars(select(User).where(User.sso_subject == subject)).first()
+
+    def user_by_email(self, email: str) -> User | None:
+        with self._session() as s:
+            return s.scalars(select(User).where(User.email == email)).first()
+
+    def add_sso_user(self, *, username: str, email: str, subject: str, slack_user_id: str | None, role: str,
+                     at: datetime) -> User:
+        with self._session.begin() as s:
+            user = User(username=username, password_hash="!sso", role=role, disabled=False, email=email,
+                        sso_subject=subject, slack_user_id=slack_user_id, created_at=at)
+            s.add(user)
+            s.flush()
+            s.refresh(user)
+        return user
+
+    # ---- audit log ------------------------------------------------------------------------
+
+    def add_audit(self, *, at: datetime, actor: str, action: str, target: str = "", ip: str = "",
+                  outcome: str = "ok", detail: dict | None = None) -> AuditEntry:
+        with self._session.begin() as s:
+            entry = AuditEntry(at=at, actor=actor[:128], action=action[:64], target=(target or "")[:200],
+                               ip=(ip or "")[:64], outcome=outcome, detail=detail or {})
+            s.add(entry)
+            s.flush()
+            s.refresh(entry)
+        entry.at = _utc(entry.at)
+        return entry
+
+    def audit(self, *, limit: int = 200, before_id: int | None = None, actor: str | None = None,
+              action: str | None = None, since: datetime | None = None) -> list[AuditEntry]:
+        query = select(AuditEntry).order_by(AuditEntry.id.desc()).limit(limit)
+        if before_id is not None:
+            query = query.where(AuditEntry.id < before_id)
+        if actor:
+            query = query.where(AuditEntry.actor == actor)
+        if action:
+            query = query.where(AuditEntry.action.startswith(action))
+        if since is not None:
+            query = query.where(AuditEntry.at >= since)
+        with self._session() as s:
+            rows = list(s.scalars(query).all())
+        for r in rows:
+            r.at = _utc(r.at)
+        return rows
+
+    # ---- alerts ----------------------------------------------------------------------------
+
+    def add_alert(self, *, source: str, dedup_key: str, incident_id: int | None, action: str, detail: str,
+                  payload: dict, at: datetime) -> Alert:
+        with self._session.begin() as s:
+            alert = Alert(source=source, dedup_key=dedup_key[:255], incident_id=incident_id, action=action,
+                          detail=detail[:2000], payload=payload, received_at=at)
+            s.add(alert)
+            s.flush()
+            s.refresh(alert)
+        alert.received_at = _utc(alert.received_at)
+        return alert
+
+    def open_incident_for_alert(self, source: str, dedup_key: str) -> Incident | None:
+        """The open incident an earlier alert with this key declared, if any."""
+        if not dedup_key:
+            return None
+        with self._session() as s:
+            row = s.execute(
+                select(Incident).join(Alert, Alert.incident_id == Incident.id)
+                .where(Alert.source == source, Alert.dedup_key == dedup_key, Alert.action == "declared",
+                       Incident.resolved_at.is_(None))
+                .order_by(Alert.id.desc()).limit(1)
+            ).scalars().first()
+        return _fix(row)
+
+    def alerts(self, *, source: str | None = None, incident_id: int | None = None, limit: int = 100) -> list[Alert]:
+        query = select(Alert).order_by(Alert.id.desc()).limit(limit)
+        if source:
+            query = query.where(Alert.source == source)
+        if incident_id is not None:
+            query = query.where(Alert.incident_id == incident_id)
+        with self._session() as s:
+            rows = list(s.scalars(query).all())
+        for r in rows:
+            r.received_at = _utc(r.received_at)
+        return rows
+
+    def latest_event(self, incident_id: int, kind: str) -> TimelineEvent | None:
+        with self._session() as s:
+            row = s.scalars(select(TimelineEvent).where(TimelineEvent.incident_id == incident_id,
+                                                        TimelineEvent.kind == kind)
+                            .order_by(TimelineEvent.id.desc()).limit(1)).first()
+        if row is not None:
+            row.at = _utc(row.at)
+        return row
+
+    def has_event(self, incident_id: int, event_type: str, since: datetime | None = None) -> bool:
+        query = select(Event.id).where(Event.incident_id == incident_id, Event.type == event_type)
+        if since is not None:
+            query = query.where(Event.occurred_at >= since)
+        with self._session() as s:
+            return s.execute(query.limit(1)).first() is not None
+
+    def last_run(self, workflow_id: str, incident_id: int) -> WorkflowRun | None:
+        with self._session() as s:
+            row = s.scalars(select(WorkflowRun).where(WorkflowRun.workflow_id == workflow_id,
+                                                      WorkflowRun.incident_id == incident_id)
+                            .order_by(WorkflowRun.id.desc()).limit(1)).first()
+        if row is not None:
+            row.started_at, row.finished_at = _utc(row.started_at), _utc(row.finished_at)
+        return row

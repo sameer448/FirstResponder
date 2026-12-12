@@ -16,14 +16,20 @@
     <div class="flash warn">No accounts yet. On the server, run:<br>
       <code>python -m firstresponder user create admin --role admin</code></div>
     {% endif %}
+    {% if config.web.sso %}
+    <a class="btn primary wide" href="/login/sso?next={{ next | urlencode }}">{{ config.web.sso.label }}</a>
+    {% if config.web.password_login %}<div class="or">or with a local account</div>{% endif %}
+    {% endif %}
+    {% if config.web.password_login %}
     <form method="post" action="/login">
       <input type="hidden" name="next" value="{{ next }}">
       <div class="field"><label for="u">User name</label>
-        <input id="u" type="text" name="username" autocomplete="username" autofocus required></div>
+        <input id="u" type="text" name="username" autocomplete="username" {{ '' if config.web.sso else 'autofocus' }} required></div>
       <div class="field"><label for="p">Password</label>
         <input id="p" type="password" name="password" autocomplete="current-password" required></div>
-      <button class="btn primary">Sign in</button>
+      <button class="btn {{ '' if config.web.sso else 'primary' }}">Sign in</button>
     </form>
+    {% endif %}
   </div>
 </div>
 </body>

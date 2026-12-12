@@ -67,6 +67,11 @@ class View:
 
     @property
     def actor(self) -> str:
+        """Signed in with Slack: the Slack user (shown as a mention). Otherwise web:<name>."""
+        return getattr(self.user, "slack_user_id", None) or f"web:{self.user.username}"
+
+    @property
+    def who(self) -> str:
         return f"web:{self.user.username}"
 
     def can(self, role: str) -> bool:
@@ -103,10 +108,15 @@ class People:
 
 
 def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | None = None,
-              throttle: auth.LoginThrottle | None = None) -> None:
+              throttle: auth.LoginThrottle | None = None, audit=None, sso_session=None) -> None:
+    """sso_session: the HTTP session used to talk to the identity provider (tests pass a fake)."""
+    from ..audit import NullAudit
+
     service = runtime.service
     repo = service.repo
     clock = clock or (lambda: datetime.now(timezone.utc))
+    audit = audit or NullAudit()
+    sso_clients: dict = {}
     throttle = throttle or auth.LoginThrottle()
     people = People(service)
     flashes: dict[int, list[tuple[str, str]]] = {}
@@ -204,8 +214,12 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
             raise _Redirect("/login?next=" + quote(target, safe=""))
         view = View(user, session)
         if not view.can(role):
+            audit.record(view.who, "web.denied", request.url.path, ip=client_ip(request), outcome="denied")
             raise HTTPException(403, "Your account cannot do that.")
         return view
+
+    def client_ip(request: Request) -> str:
+        return request.client.host if request.client else ""
 
     def page(path: str, role: str = "viewer"):
         def deco(fn):
@@ -226,10 +240,17 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
             async def endpoint(request: Request):
                 form = await request.form()
                 view = await run_in_threadpool(authenticate, request, role)
+                ip = client_ip(request)
                 if not (same_origin(request)
                         and hmac.compare_digest(str(form.get("csrf", "")), view.session.csrf)):
+                    audit.record(view.who, "web.post", request.url.path, ip=ip, outcome="denied",
+                                 detail={"reason": "csrf"})
                     raise HTTPException(403, "The form expired. Go back, reload the page and try again.")
-                return await run_in_threadpool(fn, request, view, form, **request.path_params)
+                response = await run_in_threadpool(fn, request, view, form, **request.path_params)
+                fields = sorted(k for k in form.keys() if k not in ("csrf", "password", "current", "new", "text"))
+                audit.record(view.who, "web.post", request.url.path, ip=ip,
+                             outcome="ok" if response.status_code < 400 else "failed", detail={"fields": fields})
+                return response
             app.add_api_route(path, endpoint, methods=["POST"], include_in_schema=False)
             return fn
         return deco
@@ -259,13 +280,17 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
         def attempt():
             if not same_origin(request):
                 return None, "Sign-in must come from this site."
+            if not cfg().web.password_login:
+                return None, "Password sign-in is turned off. Use single sign-on."
             if throttle.blocked(username, address):
                 return None, "Too many failed attempts. Wait 15 minutes and try again."
             user = repo.user_by_name(username)
             if user is None or user.disabled or not auth.check_password(password, user.password_hash):
                 throttle.failed(username, address)
+                audit.record(f"web:{username}", "login.password", ip=address, outcome="failed")
                 return None, "Wrong user name or password."
             throttle.succeeded(username, address)
+            audit.record(f"web:{username}", "login.password", ip=address)
             return auth.start_session(repo, user, now=clock(), hours=cfg().web.session_hours), None
 
         token, error = await run_in_threadpool(attempt)
@@ -273,10 +298,97 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
             html = env.get_template("login.html").render(next=target, error=error, no_users=False, config=cfg(),
                                                           version=__version__)
             return HTMLResponse(html, status_code=401)
+        return signed_in(request, token, target)
+
+    def signed_in(request: Request, token: str, target: str):
         resp = back(target)
         resp.set_cookie(COOKIE, token, httponly=True, samesite="lax", secure=secure_cookie(request),
                         max_age=cfg().web.session_hours * 3600, path="/")
         return resp
+
+    # ---- single sign-on ---------------------------------------------------------------------
+
+    def sso_client():
+        from ..sso import OidcClient, SsoError
+
+        settings = cfg().web.sso
+        if settings is None:
+            raise SsoError("Single sign-on is not set up.")
+        secret = runtime.env.get(settings.client_secret_env)
+        if not secret:
+            raise SsoError(f"Set {settings.client_secret_env} in .env and restart FirstResponder.")
+        cache_key = (settings, secret)
+        if cache_key not in sso_clients:
+            sso_clients.clear()
+            sso_clients[cache_key] = OidcClient(settings, client_secret=secret,
+                                                redirect_uri=f"{cfg().web.public_url}/auth/callback",
+                                                session=sso_session, clock=lambda: clock().timestamp())
+        return sso_clients[cache_key]
+
+    def login_error(message: str, status: int = 400) -> HTMLResponse:
+        html = env.get_template("login.html").render(next="/", error=message, no_users=False, config=cfg(),
+                                                      version=__version__)
+        return HTMLResponse(html, status_code=status)
+
+    @app.get("/login/sso", include_in_schema=False)
+    def sso_start(request: Request, next: str = "/"):
+        from ..sso import SsoError
+
+        try:
+            url, state = sso_client().start(safe_next(next))
+        except SsoError as exc:
+            return login_error(str(exc), 503)
+        resp = RedirectResponse(url, status_code=303)
+        resp.set_cookie("fr_sso", state, httponly=True, samesite="lax", secure=secure_cookie(request),
+                        max_age=600, path="/auth/callback")
+        return resp
+
+    @app.get("/auth/callback", include_in_schema=False)
+    def sso_callback(request: Request, code: str | None = None, state: str | None = None,
+                     error: str | None = None):
+        from ..sso import SsoError
+
+        ip = client_ip(request)
+        try:
+            identity, target = sso_client().finish(code=code, state=state, cookie_state=request.cookies.get("fr_sso"),
+                                                   error=error)
+            user = provision(identity)
+        except SsoError as exc:
+            audit.record("sso:unknown", "login.sso", ip=ip, outcome="failed", detail={"reason": str(exc)})
+            return login_error(str(exc), 401)
+        audit.record(f"web:{user.username}", "login.sso", ip=ip, detail={"email": identity.email})
+        resp = signed_in(request, auth.start_session(repo, user, now=clock(), hours=cfg().web.session_hours),
+                         target)
+        resp.delete_cookie("fr_sso", path="/auth/callback")
+        return resp
+
+    def provision(identity):
+        """The account for an SSO identity, created on first sign-in."""
+        from ..sso import SsoError
+
+        settings = cfg().web.sso
+        user = repo.user_by_sso(identity.subject)
+        role_floor = "admin" if identity.email in settings.admins else None
+        if user is None:
+            base = re.sub(r"[^a-z0-9._-]", "-", identity.email.split("@")[0].lower()).strip("-.") or "user"
+            name, n = base[:28], 1
+            while repo.user_by_name(name) is not None:
+                n += 1
+                name = f"{base[:26]}-{n}"
+            user = repo.add_sso_user(username=name, email=identity.email, subject=identity.subject,
+                                     slack_user_id=identity.slack_user_id, role=role_floor or settings.default_role,
+                                     at=clock())
+            audit.record(f"web:{name}", "user.created", name, detail={"via": "sso", "role": user.role})
+        if user.disabled:
+            raise SsoError("Your FirstResponder account is disabled. Ask an admin.")
+        changes = {}
+        if role_floor and user.role != "admin":
+            changes["role"] = "admin"
+        if identity.slack_user_id and user.slack_user_id != identity.slack_user_id:
+            changes["slack_user_id"] = identity.slack_user_id
+        if user.email != identity.email:
+            changes["email"] = identity.email
+        return repo.update_user(user.id, **changes) if changes else user
 
     @action("/logout", "viewer")
     def logout(request, view, form):
@@ -287,20 +399,35 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
 
     # ---- incidents ------------------------------------------------------------------------
 
-    def all_incidents():
-        return repo.list_incidents(limit=5000)
+    def can_see(view: View, inc) -> bool:
+        """Private incidents: admins, and people involved in it (matched by Slack user, after Sign in with Slack)."""
+        if inc is None:
+            return False
+        if not inc.is_private or view.can("admin"):
+            return True
+        me = getattr(view.user, "slack_user_id", None)
+        if not me:
+            return False
+        involved = {inc.declared_by, inc.lead_id, *repo.roles(inc.id).values(),
+                    *(t.assignee for t in repo.tasks(inc.id))}
+        return me in involved
+
+    def all_incidents(view: View | None = None):
+        rows = repo.list_incidents(limit=5000)
+        return rows if view is None else [i for i in rows if can_see(view, i)]
 
     @page("/")
     def dashboard(request, view):
         now = clock()
-        incidents = all_incidents()
+        incidents = all_incidents(view)
+        visible_ids = {i.id for i in incidents}
         open_ = sorted([i for i in incidents if i.is_open], key=lambda i: (sev_rank(i.severity_slug), -i.id))
         month = [i for i in incidents if i.created_at >= now - timedelta(days=30)]
         resolved = [i for i in month if i.resolved_at]
         mttr = None
         if resolved:
             mttr = sum(((i.resolved_at - i.created_at) for i in resolved), timedelta()) / len(resolved)
-        open_tasks = repo.tasks(state="open")
+        open_tasks = [t for t in repo.tasks(state="open") if t.incident_id in visible_ids]
         overdue_tasks = [t for t in open_tasks if t.due_at and t.due_at < now]
         stats = {
             "open": len(open_), "month": len(month), "mttr": dur(now - mttr, now) if mttr else "–",
@@ -317,7 +444,7 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
     def incidents(request, view):
         q = request.query_params
         state, type_, sev, text = q.get("state", "all"), q.get("type", ""), q.get("severity", ""), q.get("q", "")
-        rows = all_incidents()
+        rows = all_incidents(view)
         if state == "open":
             rows = [i for i in rows if i.is_open]
         elif state == "resolved":
@@ -333,9 +460,9 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
         return render(request, view, "incidents.html", rows=rows[:500], total=len(rows),
                       filters={"state": state, "type": type_, "severity": sev, "q": text})
 
-    def load(incident_id: int):
+    def load(incident_id: int, view: View):
         inc = repo.get(incident_id)
-        if inc is None:
+        if not can_see(view, inc):
             raise HTTPException(404, "No such incident")
         return inc
 
@@ -361,9 +488,11 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
 
     @page("/incidents/{incident_id:int}")
     def incident(request, view, incident_id: int):
-        inc = load(incident_id)
+        inc = load(incident_id, view)
         roles = repo.roles(inc.id)
         tab = request.query_params.get("tab", "overview")
+        audit.record(view.who, "incident.view", f"{cfg().identifier_prefix}-{inc.id}", ip=client_ip(request),
+                     detail={"tab": tab})
         ctx = dict(inc=inc, tab=tab, roles=[(r.name, roles.get(r.slug)) for r in cfg().roles],
                    fields=field_rows(inc), tasks=repo.tasks(inc.id), timeline=repo.events(inc.id),
                    runs=repo.runs(incident_id=inc.id, limit=50))
@@ -377,8 +506,9 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
 
     @page("/incidents/{incident_id:int}/retro.md")
     def retro_download(request, view, incident_id: int):
-        inc = load(incident_id)
+        inc = load(incident_id, view)
         name = f"{cfg().identifier_prefix}-{inc.id}-retrospective.md"
+        audit.record(view.who, "incident.export", f"{cfg().identifier_prefix}-{inc.id}", ip=client_ip(request))
         return PlainTextResponse(build_retro(inc), media_type="text/markdown; charset=utf-8",
                                  headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
@@ -386,7 +516,7 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
     def add_note(request, view, form, incident_id: int):
         text = str(form.get("text", "")).strip()[:4000]
         if text:
-            service.add_note(load(incident_id).id, text, view.actor)
+            service.add_note(load(incident_id, view).id, text, view.actor)
             flash(view, "Note added to the timeline.")
         return back(f"/incidents/{incident_id}?tab=timeline")
 
@@ -406,7 +536,7 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
             flash(view, "The owner must be a Slack user ID such as U0123ABCD.", "error")
             return back(f"/incidents/{incident_id}?tab=tasks")
         try:
-            service.add_task(load(incident_id).id, str(form.get("title", "")), view.actor, assignee=assignee,
+            service.add_task(load(incident_id, view).id, str(form.get("title", "")), view.actor, assignee=assignee,
                              due_at=parse_due(str(form.get("due", ""))))
             flash(view, "Task added. It was posted in the incident channel too.")
         except IncidentError as exc:
@@ -415,6 +545,9 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
 
     @action("/tasks/{task_id:int}/done", "responder")
     def task_done(request, view, form, task_id: int):
+        task = repo.task(task_id)
+        if task is None or not can_see(view, repo.get(task.incident_id)):
+            raise HTTPException(404, "No such task")
         try:
             task = service.set_task_done(task_id, form.get("done") == "1", view.actor)
         except IncidentError as exc:
@@ -425,13 +558,16 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
     @page("/tasks")
     def tasks(request, view):
         state = request.query_params.get("state", "open")
-        rows = repo.tasks(state=state if state in ("open", "done", "all") else "open", limit=2000)
-        incidents_by_id = {i.id: i for i in all_incidents()}
+        incidents_by_id = {i.id: i for i in all_incidents(view)}
+        rows = [t for t in repo.tasks(state=state if state in ("open", "done", "all") else "open", limit=2000)
+                if t.incident_id in incidents_by_id]
         return render(request, view, "tasks.html", rows=rows, state=state, incidents=incidents_by_id)
 
     @page("/runs")
     def runs(request, view):
-        return render(request, view, "runs.html", rows=repo.runs(limit=200))
+        visible = {i.id for i in all_incidents(view)}
+        rows = [r for r in repo.runs(limit=200) if r.incident_id is None or r.incident_id in visible]
+        return render(request, view, "runs.html", rows=rows)
 
     @page("/account")
     def account(request, view):
@@ -541,6 +677,14 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
              "Where people reach this web UI, e.g. https://firstresponder.example.com. Enables links from Slack."),
             ("web.session_hours", "int", "Sign-in lasts (hours)", ""),
         ]),
+        ("Escalation and audit", [
+            ("update_overdue_minutes", "int0", "Update overdue after (minutes)",
+             "When an update is this late, FirstResponder says so in the channel and fires incident.update_overdue "
+             "(use it in workflows to escalate)."),
+            ("audit.file", "text", "Also write the audit log to this file",
+             "Optional, e.g. audit.jsonl next to the config, for your SIEM to collect."),
+            ("audit.log_views", "bool", "Record who opens which incident", ""),
+        ]),
     ]
 
     def general_values() -> dict:
@@ -554,6 +698,8 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
             "pin_kickoff_message": c.pin_kickoff_message, "announce_channel": c.announce_channel or "",
             "slash_command": c.slash_command, "zoom.enabled": c.zoom.enabled, "zoom.topic": c.zoom.topic,
             "web.public_url": c.web.public_url or "", "web.session_hours": c.web.session_hours,
+            "update_overdue_minutes": c.update_overdue_minutes, "audit.file": c.audit.file or "",
+            "audit.log_views": c.audit.log_views,
         }
 
     @page("/settings", "admin")
@@ -672,6 +818,7 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
                 "invite_groups": lines(form.get("invite_groups")) or None,
                 "bookmarks": [flow({"title": r["title"], "url": r["url"]}) for r in rows(form, "title", "url")] or None,
                 "zoom": None if form.get("zoom") == "on" else False,
+                "private": True if form.get("private") == "on" else None,
             }
             for k, v in values.items():
                 if v is None:
@@ -844,7 +991,7 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
             result = {"ok": f"Valid: {', '.join(w.id for w in parsed)}"}
             if what == "test":
                 try:
-                    inc = load(int(form.get("incident", 0)))
+                    inc = load(int(form.get("incident", 0)), view)
                 except (ValueError, HTTPException):
                     return workflow_page(request, view, name, text, {"error": "Pick an incident to test with."}, 400)
                 result["tests"] = [
@@ -901,6 +1048,8 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
                  "secret_env": str(form.get("secret_env", "")).strip()}
         if events and len(events) < len(EVENT_TYPES):
             entry["events"] = events
+        if form.get("include_private") == "on":
+            entry["include_private"] = True
 
         def change(doc):
             hooks = doc.get("webhooks")
@@ -932,7 +1081,8 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
     def create_apikey(request, view, form):
         name = str(form.get("name", "")).strip()
         try:
-            token = create_key(repo, name, can_write=form.get("write") == "on", now=clock())
+            token = create_key(repo, name, can_write=form.get("write") == "on", now=clock(),
+                               can_read_private=form.get("private") == "on")
         except ApiKeyError as exc:
             flash(view, str(exc), "error")
             return back("/settings/apikeys")
@@ -948,7 +1098,123 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
     @page("/settings/users", "admin")
     def users(request, view):
         return settings_page(request, view, "settings/users.html", users=repo.users(), roles=auth.ROLES,
-                             role_help=auth.ROLE_HELP)
+                             role_help=auth.ROLE_HELP, sso=cfg().web.sso, password_login=cfg().web.password_login,
+                             secret_set=bool(cfg().web.sso and runtime.env.get(cfg().web.sso.client_secret_env)))
+
+    @action("/settings/sso", "admin")
+    def save_sso(request, view, form):
+        provider = str(form.get("provider", ""))
+
+        def change(doc):
+            if provider == "off":
+                set_path(doc, "web.sso", None)
+                set_path(doc, "web.password_login", None)
+                return
+            from ruamel.yaml.comments import CommentedMap
+
+            sso = CommentedMap()
+            sso["provider"] = provider
+            if provider == "oidc" or str(form.get("issuer", "")).strip():
+                sso["issuer"] = str(form.get("issuer", "")).strip()
+            sso["client_id"] = str(form.get("client_id", "")).strip()
+            sso["client_secret_env"] = str(form.get("client_secret_env", "")).strip() or "SSO_CLIENT_SECRET"
+            if lines(form.get("allowed_domains")):
+                sso["allowed_domains"] = flow_list(lines(form.get("allowed_domains")))
+            sso["default_role"] = str(form.get("default_role", "viewer"))
+            if lines(form.get("admins")):
+                sso["admins"] = flow_list([a.lower() for a in lines(form.get("admins"))])
+            set_path(doc, "web.sso", sso)
+            set_path(doc, "web.password_login", None if form.get("password_login") == "on" else False)
+        return save(view, change, "Single sign-on settings", "Sign-in settings saved.", "/settings/users") \
+            or back("/settings/users")
+
+    # ---- settings: alert sources -------------------------------------------------------------------
+
+    ALERT_FIELDS = ("lead", "type", "severity", "title", "summary", "dedup_key", "declare_when", "resolve_when")
+
+    @page("/settings/alerts", "admin")
+    def alerts_page(request, view):
+        edit = request.query_params.get("edit")
+        base = cfg().web.public_url or str(request.base_url).rstrip("/")
+        return settings_page(request, view, "settings/alerts.html", sources=cfg().alert_sources,
+                             edit=cfg().alert_source(edit) if edit else None, recent=repo.alerts(limit=50),
+                             base=base, api_enabled=cfg().api.enabled, fields=ALERT_FIELDS)
+
+    @action("/settings/alerts", "admin")
+    def save_alert_source(request, view, form):
+        from ruamel.yaml.comments import CommentedMap
+
+        from ..naming import slugify
+
+        original = str(form.get("original", ""))
+        name = slugify(str(form.get("name", "")))
+        entry = CommentedMap(name=name)
+        for key in ALERT_FIELDS:
+            value = str(form.get(key, "")).strip()
+            if value:
+                entry[key] = value
+        if form.get("auto_resolve") == "on":
+            entry["auto_resolve"] = True
+        if form.get("private") == "on":
+            entry["private"] = True
+
+        def change(doc):
+            items = doc.get("alert_sources")
+            if not isinstance(items, list):
+                items = doc["alert_sources"] = []
+            index = next((i for i, a in enumerate(items) if isinstance(a, dict) and a.get("name") == original), None)
+            if index is None:
+                items.append(entry)
+            else:
+                items[index] = entry
+        return save(view, change, f"Saved alert source {name}", f"Alert source {name} saved.", "/settings/alerts") \
+            or back("/settings/alerts" + (f"?edit={quote(original)}" if original else ""))
+
+    @action("/settings/alerts/{name}/delete", "admin")
+    def delete_alert_source(request, view, form, name: str):
+        def change(doc):
+            doc["alert_sources"] = [a for a in (doc.get("alert_sources") or []) if a.get("name") != name]
+        return save(view, change, f"Deleted alert source {name}", f"Deleted {name}.", "/settings/alerts") \
+            or back("/settings/alerts")
+
+    # ---- settings: audit log ---------------------------------------------------------------------------
+
+    def audit_rows(request):
+        q = request.query_params
+        before = q.get("before")
+        return repo.audit(limit=200, before_id=int(before) if before and before.isdigit() else None,
+                          actor=q.get("actor") or None, action=q.get("action") or None)
+
+    @page("/settings/audit", "admin")
+    def audit_page(request, view):
+        rows = audit_rows(request)
+        return settings_page(request, view, "settings/audit.html", rows=rows,
+                             filters={"actor": request.query_params.get("actor", ""),
+                                      "action": request.query_params.get("action", "")},
+                             more=rows[-1].id if len(rows) == 200 else None, file=cfg().audit.file)
+
+    @page("/settings/audit.csv", "admin")
+    def audit_csv(request, view):
+        import csv
+        import io
+
+        buf = io.StringIO()
+        out = csv.writer(buf)
+        out.writerow(["id", "at", "actor", "action", "target", "ip", "outcome", "detail"])
+        before = None
+        while True:  # everything, newest first, in pages
+            rows = repo.audit(limit=1000, before_id=before)
+            for r in rows:
+                cells = [r.id, r.at.isoformat(), r.actor, r.action, r.target, r.ip, r.outcome,
+                         json.dumps(r.detail, default=str)]
+                # never let a cell start a spreadsheet formula
+                out.writerow([("'" + str(c)) if str(c)[:1] in "=+-@" else c for c in cells])
+            if len(rows) < 1000:
+                break
+            before = rows[-1].id
+        audit.record(view.who, "audit.export", ip=client_ip(request))
+        return PlainTextResponse(buf.getvalue(), media_type="text/csv; charset=utf-8",
+                                 headers={"Content-Disposition": 'attachment; filename="firstresponder-audit.csv"'})
 
     @action("/settings/users", "admin")
     def create_user(request, view, form):

@@ -20,7 +20,9 @@
       <textarea id="ig" name="invite_groups" placeholder="secops-oncall">{{ t.invite_groups | join('\n') if t }}</textarea>
       <div class="help">Slack user group handles or IDs (S…). Needs a paid Slack plan.</div></div>
   </div>
-  <div class="field"><label class="check"><input type="checkbox" name="zoom" {{ 'checked' if not t or t.zoom }}> Create a Zoom bridge (when Zoom is turned on)</label></div>
+  <div class="field"><label class="check"><input type="checkbox" name="zoom" {{ 'checked' if not t or t.zoom }}> Create a Zoom bridge (when Zoom is turned on)</label>
+    <label class="check"><input type="checkbox" name="private" {{ 'checked' if t and t.private }}> Always private (e.g. insider, HR or legal matters)</label>
+    <div class="help">Private incidents are kept off the dashboard, the announcement channel, webhooks and API keys without private access. Their channel is named by ID, not by name.</div></div>
   <h3>Bookmarks</h3>
   <p class="muted small">Playbooks and references for this type, added to the channel next to the default bookmarks.</p>
   {{ link_rows('bookmarks', t.bookmarks if t else []) }}

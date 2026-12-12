@@ -1,0 +1,66 @@
+{% extends "settings/_layout.html" %}
+{% from "macros.html" import csrf_field with context %}
+{% block settings %}
+{% if not api_enabled %}<div class="flash warn">Alerts arrive through the REST API, which is turned off. Set <code>api.enabled: true</code> and restart.</div>{% endif %}
+<div class="card flush">
+  <h2 class="pad">Alert sources</h2>
+  <p class="muted pad">Monitoring tools (Grafana, Datadog, Alertmanager, your SIEM) POST alerts here with a write API key, and FirstResponder declares the incident.
+    While it is open, alerts with the same dedup key are added to it instead.</p>
+  {% if sources %}
+  <table>
+    <thead><tr><th>Source</th><th>Endpoint</th><th>Declares as</th><th></th></tr></thead>
+    <tbody>
+    {% for s in sources %}
+    <tr><td><strong>{{ s.name }}</strong>{% if s.private %} <span class="badge warn">Private</span>{% endif %}</td>
+      <td class="small"><code>POST {{ base }}/api/v1/alerts/{{ s.name }}</code></td>
+      <td class="small"><code>{{ s.type }}</code> · <code>{{ s.severity }}</code> · lead <code>{{ s.lead }}</code></td>
+      <td class="right nowrap"><a class="btn small" href="/settings/alerts?edit={{ s.name }}">Edit</a>
+        <form class="inline" method="post" action="/settings/alerts/{{ s.name }}/delete" data-confirm="Delete the {{ s.name }} alert source?">{{ csrf_field() }}<button class="btn small danger">Delete</button></form></td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<div class="empty">No alert sources yet.</div>{% endif %}
+</div>
+
+<form class="card" method="post" action="/settings/alerts">
+  {{ csrf_field() }}
+  <input type="hidden" name="original" value="{{ edit.name if edit }}">
+  <h2>{{ 'Edit ' ~ edit.name if edit else 'Add an alert source' }}</h2>
+  <p class="muted small">Every box below is a template over the alert's JSON body, e.g. <code>{% raw %}{{ alert.title }}{% endraw %}</code> or
+    <code>{% raw %}{% if alert.status == 'critical' %}sev1{% else %}sev3{% endif %}{% endraw %}</code>. Plain values work too.</p>
+  <div class="row">
+    <div class="grow field"><label for="an">Name</label><input id="an" type="text" name="name" value="{{ edit.name if edit }}" required placeholder="grafana"></div>
+    <div class="grow field"><label for="al">Lead (Slack user ID)</label><input id="al" type="text" name="lead" value="{{ edit.lead if edit }}" required placeholder="U0123ABCD"></div>
+    <div class="grow field"><label for="at">Incident type</label><input id="at" type="text" name="type" value="{{ edit.type if edit }}" required placeholder="{{ config.incident_types[0].slug }}"></div>
+    <div class="grow field"><label for="as">Severity</label><input id="as" type="text" name="severity" value="{{ edit.severity if edit }}" required placeholder="{{ config.severities[0].slug }}"></div>
+  </div>
+  <div class="field"><label for="ati">Incident name</label><input id="ati" type="text" name="title" value="{{ edit.title if edit else '' }}" placeholder="{% raw %}{{ alert.title }}{% endraw %}"></div>
+  <div class="field"><label for="asu">Summary</label><textarea id="asu" name="summary" placeholder="{% raw %}{{ alert.message }}{% endraw %}">{{ edit.summary if edit }}</textarea></div>
+  <div class="row">
+    <div class="grow field"><label for="ad">Dedup key</label><input id="ad" type="text" name="dedup_key" value="{{ edit.dedup_key if edit }}" placeholder="{% raw %}{{ alert.fingerprint }}{% endraw %}">
+      <div class="help">Same key while an incident is open: added to it.</div></div>
+    <div class="grow field"><label for="adw">Declare when</label><input id="adw" type="text" name="declare_when" value="{{ edit.declare_when if edit }}" placeholder="{% raw %}{{ alert.status == 'firing' }}{% endraw %}">
+      <div class="help">Empty: always. False, no or 0: ignore the alert.</div></div>
+    <div class="grow field"><label for="arw">Resolved when</label><input id="arw" type="text" name="resolve_when" value="{{ edit.resolve_when if edit }}" placeholder="{% raw %}{{ alert.status == 'resolved' }}{% endraw %}"></div>
+  </div>
+  <label class="check"><input type="checkbox" name="auto_resolve" {{ 'checked' if edit and edit.auto_resolve }}> Resolve the incident when the source says it is resolved (otherwise just note it)</label>
+  <label class="check"><input type="checkbox" name="private" {{ 'checked' if edit and edit.private }}> Declare as private incidents</label>
+  <div class="actions"><button class="btn primary">Save alert source</button>{% if edit %}<a class="btn" href="/settings/alerts">Cancel</a>{% endif %}</div>
+</form>
+
+<div class="card flush">
+  <h2 class="pad">Recent alerts</h2>
+  {% if recent %}
+  <table>
+    <thead><tr><th>Received</th><th>Source</th><th>Key</th><th>Result</th><th>Incident</th></tr></thead>
+    <tbody>
+    {% for a in recent %}
+    <tr><td class="small nowrap">{{ a.received_at | local }}</td><td>{{ a.source }}</td><td class="small"><code>{{ a.dedup_key | truncate(40) }}</code></td>
+      <td><span class="badge {{ 'done' if a.action in ('declared', 'resolved') else ('open' if a.action == 'failed' else 'plain') }}">{{ a.action }}</span> <span class="small muted">{{ a.detail }}</span></td>
+      <td class="id">{% if a.incident_id %}<a href="/incidents/{{ a.incident_id }}">{{ config.identifier_prefix }}-{{ a.incident_id }}</a>{% endif %}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<div class="empty">No alerts received yet.</div>{% endif %}
+</div>
+{% endblock %}

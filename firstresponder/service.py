@@ -86,6 +86,7 @@ class IncidentService:
             status_slug=self.config.statuses[0].slug, declared_by=user_id, lead_id=user_id,
             current_status=decl.current_status, next_steps=decl.next_steps, next_update_at=decl.next_update,
             update_count=0, resolution="", created_at=now, custom_fields=dict(decl.custom_fields),
+            is_private=bool(decl.private or itype.private),
         )
         ident = self.identifier(inc)
         self.repo.add_event(inc.id, "declared", actor, f"Declared {ident}: {decl.name}", now)
@@ -94,7 +95,8 @@ class IncidentService:
         # kickoff message already in place.
 
         try:
-            channel, name = self._create_channel(itype, decl.name, now)
+            # A private incident's channel is named by its identifier, not its name.
+            channel, name = self._create_channel(itype, ident if inc.is_private else decl.name, now)
         except Exception as exc:
             reason = slack_error(exc)
             log.error("%s: could not create the channel: %s", ident, reason)
@@ -115,9 +117,10 @@ class IncidentService:
         self._set_topic(inc, notes)
         self._post_kickoff(inc, itype, notes)
         inc = self._schedule_reminder(inc, notes)
-        self._announce(*messages.announce_message(ident, itype.name, self._severity_name(inc),
-                                                  self.config.severity_emoji(inc.severity_slug), inc.lead_id),
-                       notes=notes)
+        if not inc.is_private:
+            self._announce(*messages.announce_message(ident, itype.name, self._severity_name(inc),
+                                                      self.config.severity_emoji(inc.severity_slug), inc.lead_id),
+                           notes=notes)
         if notes:
             self._post(channel, messages.setup_notes(ident, notes))
         self._dm(user_id, messages.declared_dm(ident, channel))
@@ -222,6 +225,7 @@ class IncidentService:
             details=self._details(inc), severity_emoji=self.config.severity_emoji(inc.severity_slug),
             status_emoji=self.config.status_emoji(inc.status_slug), created_at=inc.created_at,
             tasks=self.repo.task_counts(inc.id), update_count=inc.update_count or 0, web_url=self.web_url(inc),
+            private=bool(inc.is_private),
         )
 
     def web_url(self, inc: Incident) -> str | None:
@@ -487,8 +491,22 @@ class IncidentService:
         self._set_topic(inc)
         self._publish(events.RESOLVED, inc, actor, {"resolution": resolution,
                                                     "duration_seconds": int(took.total_seconds())})
-        self._announce(messages.announce_resolved_text(self.identifier(inc), took))
+        if not inc.is_private:
+            self._announce(messages.announce_resolved_text(self.identifier(inc), took))
         return inc
+
+    def mark_update_overdue(self, incident_id: int) -> None:
+        """Called by the scheduler once per missed update."""
+        inc = self.repo.get(incident_id)
+        if inc is None or not inc.is_open or inc.next_update_at is None:
+            return
+        now = self.clock()
+        late = int((now - inc.next_update_at).total_seconds() // 60)
+        self.repo.add_event(inc.id, "overdue", "scheduler", f"Update overdue by {late} minutes", now)
+        self._post(inc.channel_id, messages.overdue_text(self.identifier(inc), inc.lead_id, inc.next_update_at,
+                                                         self.config.slash_command))
+        self._publish(events.UPDATE_OVERDUE, inc, "scheduler",
+                      {"due_at": events._iso(inc.next_update_at), "minutes_late": late})
 
     # ---- tasks ------------------------------------------------------------------
 
