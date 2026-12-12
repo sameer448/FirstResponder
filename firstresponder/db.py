@@ -102,8 +102,8 @@ class WorkflowRun(Base):
 
     Runs are queued in the database and executed by worker threads, so a restart
     never loses one. status: queued | running | succeeded | partial | failed |
-    needs_attention | interrupted (running when upgraded from a version without
-    durable runs). definition and context are what the run was queued with, so
+    needs_attention | cancelled | interrupted (running when upgraded from a
+    version without durable runs). definition and context are what the run was queued with, so
     editing a workflow never changes a run that already started."""
 
     __tablename__ = "workflow_runs"
@@ -517,6 +517,14 @@ class Repository:
             for attr in ("started_at", "finished_at", "available_at", "lease_until"):
                 setattr(run, attr, _utc(getattr(run, attr)))
         return run
+
+    def runs_with_status(self, statuses, limit: int = 200) -> list[WorkflowRun]:
+        with self._session() as s:
+            rows = list(s.scalars(select(WorkflowRun).where(WorkflowRun.status.in_(tuple(statuses)))
+                                  .order_by(WorkflowRun.id).limit(limit)).all())
+        for r in rows:
+            r.started_at, r.finished_at = _utc(r.started_at), _utc(r.finished_at)
+        return rows
 
     def due_run_ids(self, now: datetime, limit: int = 10) -> list[int]:
         with self._session() as s:

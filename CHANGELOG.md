@@ -25,6 +25,19 @@ migrations); back up the database before upgrading.
   HMAC tokens are refused. The not-before time (`nbf`) is also checked. New
   dependency: `PyJWT[crypto]`.
 
+### Workflow runs
+- **Late retries are cancelled after a resolve.** A retry or resume of a run
+  queued while the incident was open is cancelled once the incident is
+  resolved, so a delayed page or ticket cannot fire after the incident is
+  over.
+- **Switching a workflow off or removing it cancels its waiting runs.**
+  Workers also check before every step.
+- **Cancel:** waiting runs can be cancelled from Workflow runs or with
+  `POST /api/v1/workflow_runs/{id}/cancel`. New status: `cancelled`.
+- **Crash loops stop:** a safe-to-repeat step that is interrupted on every
+  attempt stops being repeated once it reaches its retry limit, and waits for
+  a person.
+
 **Upgrading:** an `http.request` step with `headers_from_env` now needs a
 `connection`. A webhook to `http://localhost` or another internal address
 needs `allow_private_network: true`. FirstResponder refuses to start, and

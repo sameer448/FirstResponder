@@ -324,6 +324,86 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(only_run(svc).status, "succeeded")
 
 
+class RunSafetyTest(unittest.TestCase):
+    PAGE = """
+id: page
+triggers: [incident.declared]
+steps:
+  - action: pagerduty.event
+    routing_key_env: PD
+    summary: "{{ incident.name }}"
+  - action: incident.add_note
+    text: paged
+"""
+
+    def test_a_retry_after_the_incident_was_resolved_is_cancelled(self):
+        http = ScriptedHTTP(503, 202)
+        svc, engine, clock, _ = setup(self.PAGE, http=http)
+        engine.env = {"PD": "k"}
+        inc = declare(svc)
+        self.assertEqual(only_run(svc).status, "queued")                 # waiting to retry the page
+        svc.resolve(inc.id, "fixed", "U0A")
+        clock.now = NOW + timedelta(minutes=5)
+        engine.run_due()
+        run = only_run(svc)
+        self.assertEqual((run.status, run.steps[0]["status"]), ("cancelled", "cancelled"))
+        self.assertIn("resolved", run.steps[0]["error"])
+        self.assertEqual(len(http.requests), 1)                          # no page after the resolve
+        self.assertIsNone(run.once_key)
+
+    def test_runs_started_by_the_resolve_still_retry(self):
+        http = ScriptedHTTP(503, 202)
+        svc, engine, clock, _ = setup(self.PAGE.replace("incident.declared", "incident.resolved")
+                                      .replace("summary", "event_action: resolve\n    summary"), http=http)
+        engine.env = {"PD": "k"}
+        inc = declare(svc)
+        svc.resolve(inc.id, "fixed", "U0A")
+        clock.now = NOW + timedelta(minutes=5)
+        engine.run_due()
+        self.assertEqual(only_run(svc).status, "succeeded")
+        self.assertEqual(len(http.requests), 2)
+
+    def test_switching_a_workflow_off_cancels_its_waiting_runs(self):
+        svc, engine, clock, _ = setup(NOTE_THEN_POST, inline=False)
+        declare(svc)
+        engine.workflows = (wf(NOTE_THEN_POST + "enabled: false\n", svc.config),)
+        self.assertEqual(engine.cancel_switched_off(), 1)
+        run = only_run(svc)
+        self.assertEqual((run.status, run.steps[0]["error"]), ("cancelled", "the workflow was switched off or removed"))
+        self.assertEqual(engine.run_due(), 0)
+        self.assertNotIn("first step", svc.timeline(run.incident_id))
+
+    def test_a_worker_checks_the_workflow_before_each_step(self):
+        svc, engine, clock, _ = setup(NOTE_THEN_POST, inline=False)
+        declare(svc)
+        engine.workflows = ()                                            # removed
+        engine.run_due()
+        self.assertEqual(only_run(svc).status, "cancelled")
+
+    def test_cancel_only_waiting_runs(self):
+        svc, engine, clock, _ = setup(NOTE_THEN_POST, inline=False)
+        declare(svc)
+        run_id = only_run(svc).id
+        self.assertTrue(engine.cancel(run_id, "web:admin"))
+        self.assertEqual(only_run(svc).steps[0]["error"], "cancelled by web:admin")
+        self.assertFalse(engine.cancel(run_id, "web:admin"))              # already finished
+
+    def test_a_step_that_keeps_crashing_the_process_stops_being_repeated(self):
+        http = ScriptedHTTP(200)
+        svc, engine, clock, _ = setup(CALL_OUT.format(extra="    safe_to_repeat: true"), http=http, inline=False)
+        declare(svc)
+        run = only_run(svc)
+        svc.repo.claim_run(run.id, "dead", now=clock(), lease_until=clock() + LEASE)
+        svc.repo.save_run(run.id, "dead", steps=[{"step": 0, "action": "http.request", "status": "running",
+                                                  "attempts": 3}])
+        clock.now = NOW + LEASE + timedelta(seconds=1)
+        engine.recover()
+        run = only_run(svc)
+        self.assertEqual((run.status, run.steps[0]["status"]), ("needs_attention", "unknown"))
+        self.assertIn("all 3 attempts", run.steps[0]["error"])
+        self.assertEqual(http.requests, [])
+
+
 class ConcurrencyTest(unittest.TestCase):
     def test_worker_threads_run_queued_work_and_stop_cleanly(self):
         import time
@@ -418,6 +498,8 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(client.post(f"/api/v1/workflow_runs/{run_id}/resolve", json={"decision": "skip"},
                                      headers=write).status_code, 409)
         self.assertEqual(client.get("/api/v1/workflow_runs/9999", headers=read).status_code, 404)
+        engine.run_due()                                                  # the skipped run finishes
+        self.assertEqual(client.post(f"/api/v1/workflow_runs/{run_id}/cancel", headers=write).status_code, 409)
 
 
 class WebDecisionTest(unittest.TestCase):
@@ -451,6 +533,17 @@ class WebDecisionTest(unittest.TestCase):
         self.assertEqual((run.status, run.steps[0]["decision"]), ("succeeded", "skip by web:resp"))
         r = self.post(f"/runs/{run_id}/resolve", {"decision": "skip"}, page="/runs")
         self.assertIn("not waiting", self.client.get(r.headers["location"]).text)
+
+    def test_a_queued_run_can_be_cancelled(self):
+        engine = self.engine
+        [run_id] = self.svc.repo.enqueue_runs([engine._run_row(engine.get("tag-vector"), {"incident": {}}, "manual",
+                                                               self.inc.id, "U0LEAD")])
+        self.login("resp")
+        self.assertIn("Cancel run", self.client.get("/runs").text)
+        self.post(f"/runs/{run_id}/cancel", {}, page="/runs")
+        self.assertEqual(self.svc.repo.get_run(run_id).status, "cancelled")
+        r = self.post(f"/runs/{run_id}/cancel", {}, page="/runs")
+        self.assertIn("Only a waiting run", self.client.get(r.headers["location"]).text)
 
 
 if __name__ == "__main__":

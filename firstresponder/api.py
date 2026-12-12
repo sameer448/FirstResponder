@@ -247,6 +247,16 @@ def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None
     def get_run(run_id: int, key=Depends(reader)):
         return {"run": run_dict(load_run(run_id, key))}
 
+    @app.post("/api/v1/workflow_runs/{run_id}/cancel")
+    def cancel_run(run_id: int, key=Depends(writer)):
+        """Cancel a waiting run (queued, waiting to retry, or needing attention)."""
+        load_run(run_id, key)
+        if engine is None:
+            raise HTTPException(503, "Workflows are not running")
+        if not engine.cancel(run_id, actor(key)):
+            raise HTTPException(409, "Only a waiting run can be cancelled")
+        return {"run": run_dict(repo.get_run(run_id))}
+
     @app.post("/api/v1/workflow_runs/{run_id}/resolve")
     def resolve_run(run_id: int, body: RunDecisionIn, key=Depends(writer)):
         """Decide on a run that needs attention: retry the interrupted step, skip it, or stop the run."""
