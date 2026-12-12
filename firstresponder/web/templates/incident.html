@@ -10,7 +10,7 @@
 {% set done = tasks | selectattr('is_done') | list | length %}
 {% set kind_icons = {'declared': 'alert', 'update': 'update', 'lead': 'lead', 'roles': 'roles', 'note': 'note',
                      'field': 'pencil', 'task': 'tasks', 'task_done': 'tick', 'resolved': 'flag', 'error': 'error',
-                     'overdue': 'hourglass', 'alert': 'bell', 'retro': 'doc', 'form': 'tasks'} %}
+                     'overdue': 'hourglass', 'alert': 'bell', 'retro': 'doc', 'form': 'tasks', 'runbook': 'tasks'} %}
 <section class="inc-band">
   <div class="top">
     <div>
@@ -28,7 +28,7 @@
     <div>Follow-ups<strong>{{ done }} / {{ tasks | length }} done</strong></div>
   </div>
   <nav class="tabs">
-    {% for key, label, n in [('overview', 'Overview', None), ('timeline', 'Timeline', timeline | length), ('tasks', 'Follow-ups', tasks | length), ('workflows', 'Workflow runs', runs | length)] + ([('forms', 'Forms', None)] if config.forms else []) + [('retro', 'Retrospective', None)] %}
+    {% for key, label, n in [('overview', 'Overview', None), ('timeline', 'Timeline', timeline | length), ('tasks', 'Follow-ups', tasks | length), ('workflows', 'Workflow runs', runs | length)] + ([('runbooks', 'Runbooks', runbook_count or None)] if config.runbooks or runbook_count else []) + ([('forms', 'Forms', None)] if config.forms else []) + [('retro', 'Retrospective', None)] %}
     <a href="?tab={{ key }}" class="{{ 'on' if tab == key }}">{{ label }}{% if n %} <span class="n">{{ n }}</span>{% endif %}</a>
     {% endfor %}
   </nav>
@@ -97,6 +97,7 @@
           <div class="small muted">
             {% if t.due_at and not t.is_done %}Due {{ t.due_at | local('%b %d') }}{% if t.due_at < now %} <span class="pill warn">overdue</span>{% endif %}{% endif %}
             {% if t.is_done %}Done {{ t.done_at | ago }} by {{ t.done_by | person }}{% endif %}
+            {% if t.runbook %}<span class="pill">Runbook{{ ': ' ~ t.section if t.section }}</span>{% endif %}
           </div></div>
         {% if t.assignee %}{{ person(t.assignee) }}{% endif %}
       </div>
@@ -115,6 +116,50 @@
       </div>
       <div class="help">Posted in the incident channel too. In Slack you can pick the owner by name with the Tasks button.</div>
     </form>
+    {% endif %}
+
+  {% elif tab == 'runbooks' %}
+    {% for rb in runbooks %}
+    <div class="card flush">
+      <div class="card-head"><h2>{{ icon('tasks') }} {{ rb.title }}</h2>
+        <span class="meta">{{ rb.done }} of {{ rb.total }} steps done{% if rb.url %} · <a href="{{ rb.url }}" target="_blank" rel="noopener noreferrer">Full runbook</a>{% endif %}</span></div>
+      <div class="pad"><div class="bar mb" role="img" aria-label="{{ rb.percent }}% done"><span class="w{{ ((rb.percent / 10) | round(0, 'floor') | int) * 10 }}"></span></div></div>
+      {% for section, steps in rb.sections %}
+      {% if section %}<div class="section-label pad-x">{{ section }}</div>{% endif %}
+      {% for t in steps %}
+      <div class="task {{ 'done' if t.is_done }}">
+        {{ task_box(t, '/incidents/' ~ inc.id ~ '?tab=runbooks') }}
+        <div class="title">{{ t.title }}
+          <div class="small muted">
+            {% if t.due_at and not t.is_done %}Due {{ t.due_at | local('%b %d, %H:%M') }}{% if t.due_at < now %} <span class="pill warn">overdue</span>{% endif %}{% endif %}
+            {% if t.is_done %}Done {{ t.done_at | ago }} by {{ t.done_by | person }}{% endif %}
+          </div></div>
+        {% if t.assignee %}{{ person(t.assignee) }}{% endif %}
+      </div>
+      {% endfor %}
+      {% endfor %}
+      {% if not rb.defined %}<div class="pad small muted">This runbook is no longer defined in the settings; its steps are kept.</div>{% endif %}
+    </div>
+    {% else %}
+    <div class="card"><div class="empty">No runbook is attached to this incident yet.</div></div>
+    {% endfor %}
+    {% if runbooks_available %}
+    <div class="card">
+      <div class="section-label">Runbooks that fit this incident</div>
+      {% for rb in runbooks_available %}
+      <div class="row between">
+        <div class="grow"><strong>{{ rb.title }}</strong> <span class="muted small">{{ rb.steps | length }} steps{% if rb.auto_attach %} · attached automatically when it matches{% endif %}</span>
+          {% if rb.description %}<div class="small muted">{{ rb.description }}</div>{% endif %}</div>
+        {% if view.can('responder') %}
+        <form method="post" action="/incidents/{{ inc.id }}/runbooks" class="inline">
+          {{ csrf_field() }}<input type="hidden" name="runbook" value="{{ rb.id }}">
+          <button class="btn">{{ icon('plus', 'sm') }} Attach</button>
+        </form>
+        {% endif %}
+      </div>
+      {% endfor %}
+      <div class="help">Attaching adds the steps as follow-up tasks, posts the checklist in the incident channel, and bookmarks the full runbook.</div>
+    </div>
     {% endif %}
 
   {% elif tab == 'workflows' %}

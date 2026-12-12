@@ -1,0 +1,151 @@
+{% extends "base.html" %}
+{% from "macros.html" import sev, icon with context %}
+{% block title %}Metrics{% endblock %}
+{% block crumbs %}<span class="here">Metrics</span>{% endblock %}
+
+{% macro pct(v) %}{{ '–' if v is none else v ~ '%' }}{% endmacro %}
+
+{% block body %}
+<div class="head">
+  <div><h1>Metrics</h1>
+    <div class="sub">Incidents declared in the last {{ m.days }} days{% if m.filters.type or m.filters.severity %} · filtered{% endif %} · {{ m.start | local('%b %d, %Y') }} to {{ m.end | local('%b %d, %Y') }}</div></div>
+  <div class="actions">
+    <nav class="seg" aria-label="Period">
+      {% for d in periods %}<a href="?days={{ d }}&type={{ m.filters.type }}&severity={{ m.filters.severity }}" class="{{ 'on' if d == m.days }}">{{ d }} days</a>{% endfor %}
+    </nav>
+    <a class="btn" href="/metrics.csv?{{ query }}">{{ icon('download', 'sm') }} Export CSV</a>
+  </div>
+</div>
+
+<form class="filters" method="get" action="/metrics">
+  <input type="hidden" name="days" value="{{ m.days }}">
+  <select name="type" aria-label="Type"><option value="">All types</option>
+    {% for t in config.incident_types %}<option value="{{ t.slug }}" {{ 'selected' if m.filters.type == t.slug }}>{{ t.name }}</option>{% endfor %}
+  </select>
+  <select name="severity" aria-label="Severity"><option value="">All severities</option>
+    {% for s in config.severities %}<option value="{{ s.slug }}" {{ 'selected' if m.filters.severity == s.slug }}>{{ s.name }}</option>{% endfor %}
+  </select>
+  <button class="btn">Apply</button>
+  {% if m.filters.type or m.filters.severity %}<a class="btn ghost" href="?days={{ m.days }}">Clear</a>{% endif %}
+</form>
+
+<div class="stats six">
+  <div class="stat"><div class="l">Incidents declared</div><div class="n">{{ h.declared }}</div>
+    <div class="d">{% if h.declared_change > 0 %}<span class="delta up">▲ {{ h.declared_change }}</span>{% elif h.declared_change < 0 %}<span class="delta down">▼ {{ -h.declared_change }}</span>{% else %}<span class="delta flat">0</span>{% endif %} vs previous {{ m.days }} days</div></div>
+  <div class="stat"><div class="l">Median time to resolve</div><div class="n">{{ secs(h.ttr_median) }}</div>
+    <div class="d">90th percentile {{ secs(h.ttr_p90) }}</div></div>
+  <div class="stat"><div class="l">Median time to first update</div><div class="n">{{ secs(h.ttfu_median) }}</div>
+    <div class="d">{% if h.update_overdue_rate %}<span class="delta up">{{ h.update_overdue_rate }}%</span> had an overdue update{% elif h.update_overdue_rate == 0 %}No overdue updates{% else %}No incidents{% endif %}</div></div>
+  <div class="stat {{ 'alert' if h.tasks_overdue }}"><div class="l">Follow-ups done</div><div class="n">{{ pct(h.tasks_done_rate) }}</div>
+    <div class="d">{{ h.tasks_open }} open{% if h.tasks_overdue %} · <span class="delta up">{{ h.tasks_overdue }}</span> past due{% endif %}</div></div>
+  <div class="stat"><div class="l">Retrospectives completed</div><div class="n">{{ pct(h.retro_rate) }}</div>
+    <div class="d">{{ h.retros_skipped }} skipped{% if h.retro_lag_median is not none %} · median {{ secs(h.retro_lag_median) }} after resolve{% endif %}</div></div>
+  <div class="stat {{ 'alert' if h.open_now }}"><div class="l">Open now</div><div class="n">{{ h.open_now }}</div>
+    <div class="d">{% if h.oldest_open %}Oldest open {{ secs(h.oldest_open) }}{% else %}None open{% endif %}</div></div>
+</div>
+
+<div class="grid even">
+  <div class="card flush">
+    <div class="card-head"><h2>Incidents declared per {{ m.unit }}</h2><span class="meta">{{ h.declared }} in total</span></div>
+    <div class="chart">
+      <svg viewBox="0 0 {{ counts.width }} {{ counts.height }}" role="img" aria-label="Incidents declared per {{ m.unit }}, last {{ m.days }} days">
+        {% for t in counts.ticks %}
+        <line class="grid-line {{ 'base' if loop.first }}" x1="{{ counts.left }}" x2="{{ counts.width }}" y1="{{ '%.1f' % t.y }}" y2="{{ '%.1f' % t.y }}"/>
+        <text class="axis" x="{{ counts.left - 8 }}" y="{{ '%.1f' % (t.y + 3.5) }}" text-anchor="end">{{ t.label }}</text>
+        {% endfor %}
+        {% for b in counts.bars %}
+        <g><title>{{ m.unit | capitalize }} of {{ b.label }}: {{ b.value }} incident{{ 's' if b.value != 1 }}</title>
+          <rect class="bar-hit" x="{{ '%.1f' % b.slot_x }}" y="{{ counts.top }}" width="{{ '%.1f' % b.slot_w }}" height="{{ '%.1f' % (counts.base - counts.top) }}"/>
+          {% if b.path %}<path class="bar-mark" d="{{ b.path }}"/>{% endif %}
+          {% if b.show_label %}<text class="axis" x="{{ '%.1f' % b.cx }}" y="{{ counts.height - 4 }}" text-anchor="middle">{{ b.label }}</text>{% endif %}
+        </g>
+        {% endfor %}
+      </svg>
+      <details><summary>View as table</summary>
+        <table><thead><tr><th>{{ m.unit | capitalize }} of</th><th class="right">Incidents</th><th class="right">Resolved</th><th class="right">Median time to resolve</th></tr></thead>
+          <tbody>{% for p in m.series %}<tr><td>{{ p.label }}</td><td class="right">{{ p.count }}</td><td class="right">{{ p.resolved }}</td><td class="right">{{ secs(p.ttr_median) }}</td></tr>{% endfor %}</tbody></table>
+      </details>
+    </div>
+  </div>
+
+  <div class="card flush">
+    <div class="card-head"><h2>Median time to resolve per {{ m.unit }}</h2><span class="meta">By when the incident was declared</span></div>
+    <div class="chart">
+      <svg viewBox="0 0 {{ ttr.width }} {{ ttr.height }}" role="img" aria-label="Median time to resolve per {{ m.unit }}, last {{ m.days }} days">
+        {% for t in ttr.ticks %}
+        <line class="grid-line {{ 'base' if loop.first }}" x1="{{ ttr.left }}" x2="{{ ttr.width }}" y1="{{ '%.1f' % t.y }}" y2="{{ '%.1f' % t.y }}"/>
+        <text class="axis" x="{{ ttr.left - 8 }}" y="{{ '%.1f' % (t.y + 3.5) }}" text-anchor="end">{{ t.label }}</text>
+        {% endfor %}
+        {% for b in ttr.bars %}
+        <g><title>{{ m.unit | capitalize }} of {{ b.label }}: {% if b.value is none %}no resolved incidents{% else %}median {{ secs(b.value) }}{% endif %}</title>
+          <rect class="bar-hit" x="{{ '%.1f' % b.slot_x }}" y="{{ ttr.top }}" width="{{ '%.1f' % b.slot_w }}" height="{{ '%.1f' % (ttr.base - ttr.top) }}"/>
+          {% if b.path %}<path class="bar-mark" d="{{ b.path }}"/>{% endif %}
+          {% if b.show_label %}<text class="axis" x="{{ '%.1f' % b.cx }}" y="{{ ttr.height - 4 }}" text-anchor="middle">{{ b.label }}</text>{% endif %}
+        </g>
+        {% endfor %}
+      </svg>
+      <p class="small muted">Periods with no resolved incidents have no bar. The table under the first chart lists every value.</p>
+    </div>
+  </div>
+</div>
+
+<div class="card flush">
+  <div class="card-head"><h2>By severity</h2></div>
+  <table>
+    <thead><tr><th>Severity</th><th>Incidents</th><th class="right">Median to resolve</th><th class="right">90th percentile</th><th class="right">Median to first update</th><th class="right">Follow-ups done</th><th class="right">Retros completed</th></tr></thead>
+    <tbody>
+    {% for r in m.by_severity %}
+    <tr>
+      <td>{{ sev(r.slug) }}</td>
+      <td><div class="share"><div class="track"><div class="fill s{{ sev_rank(r.slug) }} w{{ ((r.count / sev_max * 10) | round(0, 'ceil') | int) * 10 if r.count else 0 }}"></div></div><span class="n">{{ r.count }}</span></div></td>
+      <td class="right">{{ secs(r.ttr_median) }}</td><td class="right">{{ secs(r.ttr_p90) }}</td><td class="right">{{ secs(r.ttfu_median) }}</td>
+      <td class="right">{{ pct(r.tasks_done_rate) }}</td><td class="right">{{ pct(r.retro_rate) }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<div class="card flush">
+  <div class="card-head"><h2>By incident type</h2></div>
+  {% if m.by_type %}
+  <table>
+    <thead><tr><th>Type</th><th class="right">Incidents</th><th class="right">Share</th><th class="right">Median to resolve</th><th class="right">90th percentile</th><th class="right">Follow-ups done</th><th class="right">Retros completed</th></tr></thead>
+    <tbody>
+    {% for r in m.by_type %}
+    <tr><td><a href="/incidents?type={{ r.slug }}">{{ r.name }}</a></td><td class="right">{{ r.count }}</td><td class="right">{{ r.share }}%</td>
+      <td class="right">{{ secs(r.ttr_median) }}</td><td class="right">{{ secs(r.ttr_p90) }}</td>
+      <td class="right">{{ pct(r.tasks_done_rate) }}</td><td class="right">{{ pct(r.retro_rate) }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<div class="empty">No incidents in this period.</div>{% endif %}
+</div>
+
+<div class="card flush">
+  <div class="card-head"><h2>Runbooks</h2><span class="meta">Steps of runbooks attached to these incidents</span></div>
+  {% if m.runbooks %}
+  <table>
+    <thead><tr><th>Runbook</th><th class="right">Incidents</th><th class="right">Steps</th><th class="right">Steps done</th><th class="right">Median time per step</th><th class="right">Past due</th></tr></thead>
+    <tbody>
+    {% for r in m.runbooks %}
+    <tr><td>{{ r.title }}</td><td class="right">{{ r.incidents }}</td><td class="right">{{ r.steps }}</td><td class="right">{{ pct(r.done_rate) }}</td>
+      <td class="right">{{ secs(r.step_median) }}</td><td class="right">{% if r.overdue %}<span class="pill warn">{{ r.overdue }}</span>{% else %}0{% endif %}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<div class="empty">No runbooks were attached in this period{% if not config.runbooks %}. Define them under <code>runbooks:</code> in the settings{% endif %}.</div>{% endif %}
+</div>
+
+<details class="card small muted">
+  <summary>How these are measured</summary>
+  <ul>
+    <li><strong>Time to resolve</strong>: from declaring to resolving, for incidents declared in the period and resolved since. Medians and 90th percentiles, so one long incident does not skew the picture.</li>
+    <li><strong>Time to first update</strong>: from declaring to the first status update posted with the Update form.</li>
+    <li><strong>Overdue update</strong>: the next update passed its due time at least once.</li>
+    <li><strong>Follow-ups</strong> and <strong>runbooks</strong>: tasks on incidents declared in the period, including runbook steps.</li>
+    <li><strong>Retros completed</strong>: completed retrospectives as a share of resolved incidents; skipped ones count as not completed.</li>
+    <li>Private incidents count only for people who can see them.</li>
+  </ul>
+</details>
+{% endblock %}

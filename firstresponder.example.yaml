@@ -115,6 +115,47 @@ custom_fields:
     type: textarea
     forms: [update]
 
+# Runbooks: checklists for a kind of incident. Attached to an incident, the steps
+# become follow-up tasks (assigned, due, ticked off and measured like any task).
+# auto_attach: attached when an incident matches `when` (on declare, or when the
+# severity changes). Otherwise attach with "/ir runbook <id>", the web UI, the API,
+# or a workflow step (incident.attach_runbook). Each runbook is attached once.
+runbooks:
+  - id: phishing-first-hour
+    title: "Phishing: first hour"
+    url: https://wiki.example.com/runbooks/phishing     # the full runbook, bookmarked in the channel
+    when: {incident_types: [phishing]}
+    auto_attach: true
+    sections:
+      - title: Contain
+        steps:
+          - {title: Block the sender domain and URLs at the mail gateway and proxy, assignee: lead, due_in_minutes: 30}
+          - {title: Purge the lure from all mailboxes, due_in_minutes: 60}
+      - title: Assess
+        steps:
+          - {title: List who clicked or entered credentials, assignee: "role:tech", due_in_minutes: 60}
+          - Check sign-in logs of affected accounts for unusual locations
+      - title: Recover
+        steps:
+          - Reset passwords and revoke sessions of affected accounts
+          - "Tell staff: what to look for, how to report it"
+  - id: sev1-coordination
+    title: SEV1 coordination
+    when: {severities: [sev1]}
+    auto_attach: true
+    steps:
+      - {title: Brief the CISO, assignee: lead, due_in_minutes: 30}
+      - {title: Agree an update cadence with stakeholders, assignee: "role:comms", due_in_minutes: 60}
+      - {title: Start a scribe log of decisions, assignee: "role:scribe"}
+  - id: ransomware
+    title: Ransomware containment
+    when: {incident_types: [security, infrastructure]}
+    steps:                                              # attached by hand when it applies
+      - Isolate affected hosts from the network (do not power them off)
+      - Disable the accounts used by the attacker
+      - Preserve memory and disk images before rebuilding
+      - Check the integrity of backups before restoring
+
 # Custom forms: named sets of custom fields filled in at any point of an incident,
 # from the card's menu, "/ir form <id>", or a request (workflow step incident.request_form).
 # Answers are saved to the incident's fields and timeline; form.submitted fires.

@@ -18,7 +18,7 @@ RETRO_SKIP_VIEW, RETRO_ANSWER_VIEW, RETRO_FOLLOW_UPS_VIEW = (
 FORM_VIEW = "fr_form_view"
 
 IN_CHANNEL = {"update", "lead", "roles", "note", "timeline", "resolve", "run", "task", "tasks", "retro", "summary",
-              "form"}
+              "form", "runbook", "runbooks"}
 SUBCOMMANDS = IN_CHANNEL | {"new", "declare", "help"}
 _MENTION = re.compile(r"<@([UW][A-Z0-9]+)(?:\|[^>]*)?>")
 
@@ -72,6 +72,14 @@ def handle_command(payload: dict, *, client, respond: Callable[[str], None], ser
             else:
                 text, blocks = service.forms.menu(inc.id)
                 client.chat_postEphemeral(channel=channel, user=user, text=text, blocks=blocks or None)
+        elif sub in ("runbook", "runbooks"):
+            if service.runbooks is None:
+                respond("Runbooks are not set up.")
+            elif rest:
+                tasks = service.runbooks.attach(inc.id, rest.split()[0].lower(), user)
+                respond(f"Attached: {len(tasks)} steps added as tasks.")
+            else:
+                respond(service.runbooks.menu_text(inc))
         elif sub == "summary":
             respond(catch_up(service, inc))
         elif sub == "retro":

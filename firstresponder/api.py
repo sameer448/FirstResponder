@@ -370,6 +370,47 @@ def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None
         return {"submission": {"id": sub.id, "form": sub.form_id, "by": sub.user_id, "answers": sub.answers,
                                "submitted_at": _iso(sub.submitted_at)}}
 
+    @app.get("/api/v1/metrics")
+    def get_metrics(days: int = 90, type: str = "", severity: str = "", key=Depends(reader)):
+        from . import events as ev
+        from . import metrics as m
+
+        if days not in m.PERIODS:
+            raise HTTPException(422, f"days must be one of {list(m.PERIODS)}")
+        incs = [i for i in repo.list_incidents(limit=100000) if visible(i, key)]
+        ids = {i.id for i in incs}
+        data = m.Inputs(incidents=incs, tasks=[t for t in repo.tasks(limit=1_000_000) if t.incident_id in ids],
+                        retros=[r for r in repo.retros() if r.incident_id in ids],
+                        first_update={k: v for k, v in repo.first_timeline_at("update").items() if k in ids},
+                        overdue=repo.incidents_with_event(ev.UPDATE_OVERDUE) & ids)
+        return m.as_json(m.compute(data, now=clock(), days=days, config=service.config, type_slug=type,
+                                   severity=severity))
+
+    def runbook_flow():
+        from .runbooks import RunbookFlow
+
+        return service.runbooks or RunbookFlow(service)
+
+    @app.get("/api/v1/incidents/{incident_id}/runbooks")
+    def list_runbooks(incident_id: int, key=Depends(reader)):
+        inc = load(incident_id, key)
+        flow = runbook_flow()
+        return {
+            "attached": [{"id": p["id"], "title": p["title"], "done": p["done"], "total": p["total"],
+                          "steps": [task_dict(t) for _, steps in p["sections"] for t in steps]}
+                         for p in flow.progress(inc.id)],
+            "available": [{"id": r.id, "title": r.title, "steps": len(r.steps), "auto_attach": r.auto_attach}
+                          for r in flow.available(inc)],
+        }
+
+    @app.post("/api/v1/incidents/{incident_id}/runbooks/{runbook_id}", status_code=201)
+    def attach_runbook(incident_id: int, runbook_id: str, key=Depends(writer)):
+        inc = load(incident_id, key)
+        if service.config.runbook(runbook_id) is None:
+            raise HTTPException(404, f"There is no runbook {runbook_id!r}")
+        tasks = run(lambda: runbook_flow().attach(inc.id, runbook_id, actor(key)))
+        return {"runbook": runbook_id, "steps": [task_dict(t) for t in tasks]}
+
     @app.post("/api/v1/incidents/{incident_id}/resolve")
     def resolve(incident_id: int, body: ResolveIn, key=Depends(writer)):
         inc = load(incident_id, key)

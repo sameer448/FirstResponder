@@ -1,0 +1,33 @@
+# Page through Opsgenie on SEV1 and SEV2 security incidents, and close the alert on resolve.
+# Needs OPSGENIE_API_KEY (an API integration key) in .env. EU accounts: region: eu.
+- id: opsgenie-page
+  name: Page the security on-call in Opsgenie
+  enabled: false
+  triggers: [incident.declared, incident.severity_changed]
+  once_per_incident: true
+  when:
+    rules:
+      - {field: incident.type, is: [security, data_breach]}
+      - {field: incident.severity, is: [sev1, sev2]}
+  steps:
+    - action: opsgenie.alert
+      api_key_env: OPSGENIE_API_KEY
+      message: "{{ incident.identifier }}: {{ incident.name }}"
+      priority: "{{ 'P1' if incident.severity.slug == 'sev1' else 'P2' }}"
+      description: "{{ incident.summary }}"
+      responders:
+        - {type: team, name: Security On-Call}
+      tags: [firstresponder, "{{ incident.type.slug }}"]
+
+- id: opsgenie-close
+  name: Close the Opsgenie alert on resolve
+  enabled: false
+  triggers: [incident.resolved]
+  when:
+    rules:
+      - {field: incident.type, is: [security, data_breach]}
+  steps:
+    - action: opsgenie.alert
+      api_key_env: OPSGENIE_API_KEY
+      alert_action: close
+      note: "Resolved in FirstResponder: {{ incident.resolution }}"

@@ -382,18 +382,115 @@ def _jira(engine, ctx, params, incident_id):
     key = str((resp.json() or {}).get("key", ""))
     if not _JIRA_KEY.match(key):
         raise StepError("Jira did not return an issue key")
-    link = f"{base}/browse/{key}"
+    _announce_issue(engine, incident_id, params, "Jira", key, f"{base}/browse/{key}")
+    return f"created {key}"
+
+
+def _announce_issue(engine, incident_id, params, system: str, key: str, link: str) -> None:
+    """Post a new ticket's link in the channel, bookmark it, and save its key to a custom field."""
     inc = engine.service.repo.get(incident_id) if incident_id else None
     if params.get("post_link", True) and inc and inc.channel_id:
         engine.service.slack.chat_postMessage(channel=inc.channel_id,
-                                              text=f":ticket: Jira issue <{link}|{key}> created.")
+                                              text=f":ticket: {system} issue <{link}|{key}> created.")
         try:
-            engine.service.slack.bookmarks_add(channel_id=inc.channel_id, title=f"Jira {key}", type="link", link=link)
+            engine.service.slack.bookmarks_add(channel_id=inc.channel_id, title=f"{system} {key}", type="link",
+                                               link=link)
         except Exception:
             pass
     if params.get("save_to_field") and inc:
         engine.service.set_field(incident_id, params["save_to_field"], key, engine.actor)
-    return f"created {key}"
+
+
+OPSGENIE_URLS = {"us": "https://api.opsgenie.com", "eu": "https://api.eu.opsgenie.com"}
+OPSGENIE_PRIORITIES = ("P1", "P2", "P3", "P4", "P5")
+OPSGENIE_RESPONDER_TYPES = ("team", "user", "escalation", "schedule")
+
+
+def _opsgenie(engine, ctx, params, incident_id):
+    """Opsgenie Alert API: create an alert (which pages per your Opsgenie rules), or acknowledge or close it."""
+    from urllib.parse import quote
+
+    base = OPSGENIE_URLS[params.get("region", "us")]
+    action = params.get("alert_action", "create")
+    alias = str(render(PLAIN_TEMPLATES, params.get("alias", "{{ incident.identifier }}"), ctx)).strip()[:512]
+    if not alias:
+        raise StepError("the alias is empty")
+    headers = {"Authorization": f"GenieKey {_secret(engine, params['api_key_env'])}",
+               "User-Agent": "FirstResponder-Workflows/1"}
+    if action == "create":
+        priority = str(render(PLAIN_TEMPLATES, params.get("priority", "P3"), ctx)).strip().upper()
+        if priority not in OPSGENIE_PRIORITIES:
+            raise StepError(f"priority must be one of {', '.join(OPSGENIE_PRIORITIES)} (got {priority!r})")
+        body = {"message": str(render(PLAIN_TEMPLATES, params["message"], ctx)).replace("\n", " ")[:130],
+                "alias": alias, "priority": priority, "source": "FirstResponder",
+                "description": str(render(PLAIN_TEMPLATES, params.get("description", ""), ctx))[:15000],
+                "details": {"incident": str((ctx.get("incident") or {}).get("identifier") or "")}}
+        url = engine.service.web_url(engine.service.repo.get(incident_id)) if incident_id else None
+        if url:
+            body["details"]["link"] = url
+        if params.get("tags"):
+            body["tags"] = [str(render(PLAIN_TEMPLATES, t, ctx))[:50] for t in params["tags"]][:20]
+        if params.get("responders"):
+            body["responders"] = [dict(r) for r in params["responders"]]
+        endpoint = f"{base}/v2/alerts"
+    else:
+        body = {"source": "FirstResponder", "user": "FirstResponder",
+                "note": str(render(PLAIN_TEMPLATES, params.get("note", ""), ctx))[:25000]}
+        endpoint = f"{base}/v2/alerts/{quote(alias, safe='')}/{action}?identifierType=alias"
+    resp = engine.session.post(endpoint, json=body, timeout=10, allow_redirects=False, headers=headers)
+    if resp.status_code != 202:
+        raise StepError(f"Opsgenie answered HTTP {resp.status_code}")
+    return f"Opsgenie {action} ({alias})"
+
+
+LINEAR_URL = "https://api.linear.app/graphql"
+LINEAR_CREATE = ("mutation FirstResponderIssue($input: IssueCreateInput!) "
+                 "{ issueCreate(input: $input) { success issue { id identifier url } } }")
+_LINEAR_KEY = re.compile(r"^[A-Z][A-Z0-9]{0,9}-\d+$")
+_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def _linear(engine, ctx, params, incident_id):
+    """Create a Linear issue; post the link in the channel and bookmark it."""
+    key = _secret(engine, params["api_key_env"])
+    auth = key if key.startswith("lin_api_") else f"Bearer {key}"   # personal API key, or an OAuth token
+    issue = {"teamId": params["team_id"],
+             "title": str(render(PLAIN_TEMPLATES, params["title"], ctx)).replace("\n", " ")[:255],
+             "description": str(render(PLAIN_TEMPLATES, params.get("description", ""), ctx))}
+    if params.get("priority") is not None:
+        issue["priority"] = int(params["priority"])
+    if params.get("label_ids"):
+        issue["labelIds"] = list(params["label_ids"])
+    if params.get("project_id"):
+        issue["projectId"] = params["project_id"]
+    resp = engine.session.post(LINEAR_URL, json={"query": LINEAR_CREATE, "variables": {"input": issue}},
+                               timeout=15, allow_redirects=False,
+                               headers={"Authorization": auth, "Content-Type": "application/json",
+                                        "User-Agent": "FirstResponder-Workflows/1"})
+    if resp.status_code != 200:
+        raise StepError(f"Linear answered HTTP {resp.status_code}")
+    data = resp.json() or {}
+    if data.get("errors"):
+        raise StepError(f"Linear refused the issue: {str(data['errors'][0].get('message', ''))[:200]}")
+    created = ((data.get("data") or {}).get("issueCreate") or {})
+    found = created.get("issue") or {}
+    ident, link = str(found.get("identifier", "")), str(found.get("url", ""))
+    if not created.get("success") or not _LINEAR_KEY.match(ident) or not link.startswith("https://linear.app/"):
+        raise StepError("Linear did not return an issue")
+    _announce_issue(engine, incident_id, params, "Linear", ident, link)
+    return f"created {ident}"
+
+
+def _attach_runbook(engine, ctx, params, incident_id):
+    flow = getattr(engine.service, "runbooks", None)
+    if flow is None:
+        raise StepError("runbooks are not set up")
+    if not incident_id:
+        raise StepError("this trigger has no incident")
+    if params["runbook"] in engine.service.repo.runbooks_attached(incident_id):
+        return f"{params['runbook']} was already attached"
+    tasks = flow.attach(incident_id, params["runbook"], engine.actor)
+    return f"attached {params['runbook']} ({len(tasks)} steps)"
 
 
 def _request_form(engine, ctx, params, incident_id):
@@ -443,6 +540,12 @@ ACTIONS: dict[str, Action] = {
     "incident.assign_role": Action(("role", "user"), (), _assign_role),
     "incident.add_task": Action(("title",), ("assignee", "due_in_hours"), _add_task),
     "incident.request_form": Action(("form",), ("assignee", "due_in_hours", "note"), _request_form),
+    "incident.attach_runbook": Action(("runbook",), (), _attach_runbook),
+    "opsgenie.alert": Action(("api_key_env",), ("alert_action", "message", "alias", "priority", "description",
+                                                "responders", "tags", "note", "region"), _opsgenie),
+    "linear.create_issue": Action(("api_key_env", "team_id", "title"),
+                                  ("description", "priority", "label_ids", "project_id", "post_link",
+                                   "save_to_field"), _linear),
     "pagerduty.event": Action(("routing_key_env",), ("summary", "severity", "event_action", "dedup_key", "source"),
                               _pagerduty),
     "jira.create_issue": Action(("base_url", "project", "summary", "email_env", "token_env"),
@@ -555,6 +658,45 @@ def _validate_step(raw, where: str, config: Config) -> Step:
                 raise WorkflowError(f"{where}.{key} must name an environment variable")
         if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,9}", str(raw["project"])):
             raise WorkflowError(f"{where}.project must be a Jira project key such as SEC")
+        if raw.get("save_to_field") and config.custom_field(raw["save_to_field"]) is None:
+            raise WorkflowError(f"{where}: there is no custom field {raw['save_to_field']!r}")
+    if action == "incident.attach_runbook" and config.runbook(str(raw["runbook"])) is None:
+        raise WorkflowError(f"{where}: there is no runbook {raw['runbook']!r} (define it under runbooks:)")
+    if action == "opsgenie.alert":
+        if not _ENV_NAME.match(str(raw["api_key_env"])):
+            raise WorkflowError(f"{where}.api_key_env must name an environment variable")
+        alert_action = raw.get("alert_action", "create")
+        if alert_action not in ("create", "acknowledge", "close"):
+            raise WorkflowError(f"{where}.alert_action must be create, acknowledge or close")
+        if alert_action == "create" and "message" not in raw:
+            raise WorkflowError(f"{where} (opsgenie.alert): creating an alert needs a message")
+        if raw.get("region", "us") not in OPSGENIE_URLS:
+            raise WorkflowError(f"{where}.region must be us or eu")
+        priority = str(raw.get("priority", "P3"))
+        if "{{" not in priority and priority.upper() not in OPSGENIE_PRIORITIES:
+            raise WorkflowError(f"{where}.priority must be one of {list(OPSGENIE_PRIORITIES)}")
+        for key in ("tags", "responders"):
+            if key in raw and not isinstance(raw[key], list):
+                raise WorkflowError(f"{where}.{key} must be a list")
+        for i, r in enumerate(raw.get("responders") or []):
+            if not isinstance(r, dict) or r.get("type") not in OPSGENIE_RESPONDER_TYPES \
+                    or not ({"name", "id", "username"} & set(r)) or set(r) - {"type", "name", "id", "username"}:
+                raise WorkflowError(f"{where}.responders[{i}] must be {{type: team|user|escalation|schedule, "
+                                    "name: ...}} (or id:, or username: for a user)")
+    if action == "linear.create_issue":
+        if not _ENV_NAME.match(str(raw["api_key_env"])):
+            raise WorkflowError(f"{where}.api_key_env must name an environment variable")
+        if not _UUID.match(str(raw["team_id"])):
+            raise WorkflowError(f"{where}.team_id must be the Linear team's ID (a UUID: Linear, Cmd/Ctrl+K, "
+                                "'Copy model UUID' on the team)")
+        if raw.get("project_id") and not _UUID.match(str(raw["project_id"])):
+            raise WorkflowError(f"{where}.project_id must be a Linear project ID (a UUID)")
+        labels = raw.get("label_ids")
+        if labels is not None and (not isinstance(labels, list) or not all(_UUID.match(str(x)) for x in labels)):
+            raise WorkflowError(f"{where}.label_ids must be a list of Linear label IDs (UUIDs)")
+        priority = raw.get("priority")
+        if priority is not None and (isinstance(priority, bool) or priority not in (0, 1, 2, 3, 4)):
+            raise WorkflowError(f"{where}.priority must be 0 (none), 1 (urgent), 2 (high), 3 (medium) or 4 (low)")
         if raw.get("save_to_field") and config.custom_field(raw["save_to_field"]) is None:
             raise WorkflowError(f"{where}: there is no custom field {raw['save_to_field']!r}")
     if action == "incident.add_task" and "due_in_hours" in raw:

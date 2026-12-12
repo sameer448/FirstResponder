@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text, create_engine, delete, select
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, JSON, String, Text, create_engine, delete, func, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -136,6 +136,8 @@ class Task(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     done_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
     done_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    runbook: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)   # step of this runbook
+    section: Mapped[str | None] = mapped_column(String(80), nullable=True)
 
     @property
     def is_done(self) -> bool:
@@ -507,14 +509,44 @@ class Repository:
     # ---- tasks ------------------------------------------------------------------
 
     def add_task(self, *, incident_id: int, title: str, assignee: str | None, due_at: datetime | None,
-                 created_by: str | None, at: datetime) -> Task:
+                 created_by: str | None, at: datetime, runbook: str | None = None,
+                 section: str | None = None) -> Task:
         with self._session.begin() as s:
             task = Task(incident_id=incident_id, title=title, assignee=assignee, due_at=due_at,
-                        created_by=created_by, created_at=at)
+                        created_by=created_by, created_at=at, runbook=runbook, section=section)
             s.add(task)
             s.flush()
             s.refresh(task)
         return _fix_task(task)
+
+    def add_tasks(self, rows: list[dict]) -> list[Task]:
+        """Several tasks in one transaction (a runbook's steps)."""
+        with self._session.begin() as s:
+            tasks = [Task(**row) for row in rows]
+            s.add_all(tasks)
+            s.flush()
+            for t in tasks:
+                s.refresh(t)
+        return [_fix_task(t) for t in tasks]
+
+    def runbooks_attached(self, incident_id: int) -> list[str]:
+        with self._session() as s:
+            rows = s.execute(select(Task.runbook).where(Task.incident_id == incident_id, Task.runbook.is_not(None))
+                             .group_by(Task.runbook).order_by(func.min(Task.id))).all()
+        return [r[0] for r in rows]
+
+    def first_timeline_at(self, kind: str) -> dict[int, datetime]:
+        """incident id -> when its first timeline entry of this kind happened (e.g. the first update)."""
+        with self._session() as s:
+            rows = s.execute(select(TimelineEvent.incident_id, func.min(TimelineEvent.at))
+                             .where(TimelineEvent.kind == kind).group_by(TimelineEvent.incident_id)).all()
+        return {i: _utc(at) for i, at in rows}
+
+    def incidents_with_event(self, event_type: str) -> set[int]:
+        with self._session() as s:
+            rows = s.execute(select(Event.incident_id).where(Event.type == event_type, Event.incident_id.is_not(None))
+                             .distinct()).all()
+        return {r[0] for r in rows}
 
     def task(self, task_id: int) -> Task | None:
         with self._session() as s:

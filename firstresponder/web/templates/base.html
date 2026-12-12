@@ -20,6 +20,7 @@
       <a href="/" class="{{ 'on' if path == '/' }}">{{ icon('home') }} Overview</a>
       <a href="/incidents" class="{{ 'on' if path.startswith('/incidents') }}">{{ icon('alert') }} Incidents{% if nav_open %}<span class="count">{{ nav_open }}</span>{% endif %}</a>
       <a href="/tasks" class="{{ 'on' if path.startswith('/tasks') }}">{{ icon('tasks') }} Follow-ups</a>
+      <a href="/metrics" class="{{ 'on' if path.startswith('/metrics') }}">{{ icon('chart') }} Metrics</a>
       <div class="label">Automate</div>
       <a href="/runs" class="{{ 'on' if path.startswith('/runs') }}">{{ icon('flow') }} Workflow runs</a>
       {% if view.can('admin') %}

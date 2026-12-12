@@ -224,6 +224,10 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
             **ctx)
         return HTMLResponse(html, status_code=status)
 
+    def csv_safe(cell):
+        """Never let a cell start a spreadsheet formula (and leave empty cells empty)."""
+        return "'" + str(cell) if str(cell).startswith(("=", "+", "-", "@")) else cell
+
     def flash(view: View, text: str, kind: str = "ok") -> None:
         flashes.setdefault(view.session.id, []).append((kind, text))
 
@@ -523,6 +527,123 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
         return {"width": width, "height": height, "bars": bars, "ticks": ticks, "left": left, "base": base,
                 "top": top, "total": sum(p["count"] for p in points)}
 
+    # ---- metrics -----------------------------------------------------------------------------------
+
+    def metric_chart(labels: list[str], values: list, ceiling: float, ticks: list[tuple[float, str]],
+                     width: int = 560, height: int = 200) -> dict:
+        """SVG geometry for a single-series bar chart with any scale: thin bars with 4px
+        rounded tops on the baseline, a light grid, every k-th label so they never collide."""
+        left, top, bottom = 40, 14, 22
+        plot_h = height - top - bottom
+        n = max(len(values), 1)
+        slot = (width - left) / n
+        bar_w = min(28.0, slot * 0.56)
+        base = top + plot_h
+        every = max(1, -(-n // 7))
+        bars = []
+        for i, (label, v) in enumerate(zip(labels, values)):
+            x = left + slot * i + (slot - bar_w) / 2
+            h = plot_h * (v or 0) / ceiling if ceiling else 0
+            y = base - h
+            r = min(4.0, h, bar_w / 2)
+            path = (f"M{x:.1f},{base:.1f} V{y + r:.1f} Q{x:.1f},{y:.1f} {x + r:.1f},{y:.1f} "
+                    f"H{x + bar_w - r:.1f} Q{x + bar_w:.1f},{y:.1f} {x + bar_w:.1f},{y + r:.1f} V{base:.1f} Z") if h > 0 else ""
+            bars.append({"label": label, "value": v, "path": path, "cx": x + bar_w / 2, "y": y,
+                         "slot_x": left + slot * i, "slot_w": slot, "show_label": i % every == (n - 1) % every})
+        return {"width": width, "height": height, "bars": bars, "left": left, "base": base, "top": top,
+                "ticks": [{"label": lab, "y": base - plot_h * v / ceiling} for v, lab in ticks] if ceiling else []}
+
+    def nice_step(raw: float) -> float:
+        import math
+
+        if raw <= 0:
+            return 1
+        mag = 10 ** math.floor(math.log10(raw))
+        return next(m * mag for m in (1, 2, 2.5, 5, 10) if m * mag >= raw)
+
+    def count_chart(series: list[dict]) -> dict:
+        top_value = max([p["count"] for p in series] + [1])
+        step = max(1, -(-top_value // 4))
+        ceiling = step * -(-top_value // step)
+        return metric_chart([p["label"] for p in series], [p["count"] for p in series], ceiling,
+                            [(v, str(v)) for v in range(0, ceiling + 1, step)])
+
+    def duration_chart(series: list[dict]) -> dict:
+        values = [p["ttr_median"] for p in series]
+        top_value = max([v for v in values if v] + [0])
+        unit, suffix = (60, "m") if top_value <= 2 * 3600 else (3600, "h") if top_value <= 72 * 3600 else (86400, "d")
+        scaled = top_value / unit or 1
+        step = nice_step(scaled / 4)
+        ceiling = step * -(-scaled // step)
+        ticks, v = [], 0.0
+        while v <= ceiling + 1e-9:
+            ticks.append((v * unit, f"{v:g}{suffix}"))
+            v += step
+        return metric_chart([p["label"] for p in series], values, ceiling * unit, ticks)
+
+    def secs(value) -> str:
+        from ..messages import duration
+
+        return "–" if value is None else duration(timedelta(seconds=value))
+
+    def metrics_inputs(view: View | None):
+        from .. import events as ev
+        from ..metrics import Inputs
+
+        incs = all_incidents(view)
+        ids = {i.id for i in incs}
+        return Inputs(incidents=incs,
+                      tasks=[t for t in repo.tasks(limit=1_000_000) if t.incident_id in ids],
+                      retros=[r for r in repo.retros() if r.incident_id in ids],
+                      first_update={k: v for k, v in repo.first_timeline_at("update").items() if k in ids},
+                      overdue=repo.incidents_with_event(ev.UPDATE_OVERDUE) & ids)
+
+    def metrics_params(request) -> tuple[int, str, str]:
+        from ..metrics import PERIODS
+
+        q = request.query_params
+        try:
+            days = int(q.get("days", 90))
+        except ValueError:
+            days = 90
+        days = days if days in PERIODS else 90
+        type_ = q.get("type", "") if cfg().incident_type(q.get("type", "")) else ""
+        sev = q.get("severity", "") if q.get("severity", "") in {s.slug for s in cfg().severities} else ""
+        return days, type_, sev
+
+    @page("/metrics")
+    def metrics_page(request, view):
+        from .. import metrics as m
+
+        days, type_, sev = metrics_params(request)
+        result = m.compute(metrics_inputs(view), now=clock(), days=days, config=cfg(), type_slug=type_, severity=sev)
+        return render(request, view, "metrics.html", m=result, h=result["headline"], periods=m.PERIODS,
+                      counts=count_chart(result["series"]), ttr=duration_chart(result["series"]), secs=secs,
+                      sev_max=max([r["count"] for r in result["by_severity"]] + [1]),
+                      query=f"days={days}&type={type_}&severity={sev}")
+
+    @page("/metrics.csv")
+    def metrics_csv(request, view):
+        import csv
+        import io
+
+        from .. import metrics as m
+
+        days, type_, sev = metrics_params(request)
+        buf = io.StringIO()
+        out = csv.writer(buf)
+        rows = list(m.incident_rows(metrics_inputs(view), now=clock(), days=days, config=cfg(), type_slug=type_,
+                                    severity=sev))
+        header = ["incident", "type", "severity", "status", "declared_at", "resolved_at", "time_to_resolve_minutes",
+                  "time_to_first_update_minutes", "update_ever_overdue", "tasks", "tasks_done", "runbooks",
+                  "retrospective"]
+        out.writerow(header)
+        for row in rows:
+            out.writerow([csv_safe(row[k]) for k in header])
+        audit.record(view.who, "metrics.export", ip=client_ip(request), detail={"days": days})
+        return PlainTextResponse(buf.getvalue(), media_type="text/csv; charset=utf-8",
+                                 headers={"Content-Disposition": f'attachment; filename="firstresponder-metrics-{days}d.csv"'})
+
     @page("/incidents")
     def incidents(request, view):
         q = request.query_params
@@ -587,7 +708,11 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
             days[-1][1].append(e)
         ctx = dict(inc=inc, tab=tab, roles=[(r.name, roles.get(r.slug)) for r in cfg().roles],
                    fields=field_rows(inc), tasks=repo.tasks(inc.id), timeline=timeline, days=days,
-                   runs=repo.runs(incident_id=inc.id, limit=50), itype=cfg().incident_type(inc.type_slug))
+                   runs=repo.runs(incident_id=inc.id, limit=50), itype=cfg().incident_type(inc.type_slug),
+                   runbook_count=len(repo.runbooks_attached(inc.id)))
+        if tab == "runbooks":
+            ctx["runbooks"] = runbook_flow().progress(inc.id)
+            ctx["runbooks_available"] = runbook_flow().available(inc)
         if tab == "forms":
             from ..fields import plain
 
@@ -649,6 +774,20 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
         except IncidentError as exc:
             flash(view, str(exc), "error")
         return back(f"/incidents/{incident_id}?tab=tasks")
+
+    def runbook_flow():
+        from ..runbooks import RunbookFlow
+
+        return service.runbooks or RunbookFlow(service)
+
+    @action("/incidents/{incident_id:int}/runbooks", "responder")
+    def attach_runbook(request, view, form, incident_id: int):
+        try:
+            tasks = runbook_flow().attach(load(incident_id, view).id, str(form.get("runbook", "")), view.actor)
+            flash(view, f"Runbook attached: {len(tasks)} steps added. The checklist was posted in the incident channel.")
+        except IncidentError as exc:
+            flash(view, str(exc), "error")
+        return back(f"/incidents/{incident_id}?tab=runbooks")
 
     @action("/tasks/{task_id:int}/done", "responder")
     def task_done(request, view, form, task_id: int):
@@ -1334,7 +1473,7 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
                 cells = [r.id, r.at.isoformat(), r.actor, r.action, r.target, r.ip, r.outcome,
                          json.dumps(r.detail, default=str)]
                 # never let a cell start a spreadsheet formula
-                out.writerow([("'" + str(c)) if str(c)[:1] in "=+-@" else c for c in cells])
+                out.writerow([csv_safe(c) for c in cells])
             if len(rows) < 1000:
                 break
             before = rows[-1].id
