@@ -1,0 +1,365 @@
+# Managing FirstResponder as code
+
+This guide sets up FirstResponder so that every change to its settings and
+workflows goes through a git repository and a CI/CD pipeline:
+
+1. someone proposes a change in a pull request;
+2. CI checks it automatically;
+3. the right people approve it;
+4. the pipeline deploys it, checks that FirstResponder came back healthy, and
+   rolls back on its own if it did not.
+
+It is written for the platform or security engineers who set the pipeline up,
+and for the incident leads who propose and review changes. Ready-to-use files
+are in [`examples/config-as-code/`](../examples/config-as-code).
+
+---
+
+## 1. How it fits together
+
+```
+ engineer            Git host (GitHub)                          FirstResponder host
+ ────────            ─────────────────                          ───────────────────
+ edit YAML ──► pull request ──► CI: lint, validate, secret scan
+                    │
+                    ▼
+            review by code owners (required)
+                    │  merge to main
+                    ▼
+            deploy job ──► staging ──► approval ──► production ──► ssh: firstresponder-deploy <sha>
+                                                                      │ 1. refuse if the server has
+                                                                      │    unreviewed web UI changes
+                                                                      │ 2. validate <sha> with the exact
+                                                                      │    version running here
+                                                                      │ 3. check out <sha>, restart
+                                                                      │ 4. health check; roll back on failure
+```
+
+The git repository is the source of truth. The server's copy of the settings
+is a checkout of that repository and is only changed by the deploy script.
+
+## 2. What lives in git, and what does not
+
+| In the config repository (reviewed, versioned) | Not in git (and why) |
+|---|---|
+| `firstresponder.yaml`: incident types and who they invite, playbook bookmarks, severities, statuses, roles, custom fields, channel naming, reminders, webhooks, alert sources, single sign-on settings, audit settings | **Secrets.** Slack tokens, the SSO client secret, webhook signing secrets, PagerDuty and Jira keys stay in `.env` or your secret manager. The YAML only names the variable (`secret_env: WEBHOOK_SIEM_SECRET`). |
+| `workflows/*.yaml`: automation, escalation, paging, ticketing and checklists (`incident.add_task` steps) | **Web UI accounts and API keys.** These are stored in the database. Manage them with `python -m firstresponder user ...` and `apikey ...`, or in the web UI. Every change is in the audit log. |
+| The pipeline itself (`.github/`), code owners, the deploy script | **Incident data.** Incidents, timelines, tasks and the audit log live in the database. |
+
+## 3. One-time setup
+
+### 3.1 Create the config repository
+
+Make a **separate** repository (e.g. `firstresponder-config`), private, with
+this layout:
+
+```
+firstresponder-config/
+├── firstresponder.yaml
+├── workflows/
+│   ├── sev1-security-escalation.yaml
+│   └── phishing-checklist.yaml
+├── ops/
+│   └── firstresponder-deploy.sh      # copied to the server once (section 3.3)
+├── .github/
+│   ├── CODEOWNERS
+│   ├── pull_request_template.md
+│   └── workflows/
+│       ├── validate.yml
+│       └── deploy.yml
+├── .yamllint.yml
+└── .gitignore
+```
+
+Start from your current settings: copy the running `firstresponder.yaml` and
+`workflows/` folder into it and commit them.
+
+`.gitignore` must exclude what FirstResponder writes next to the config at run
+time:
+
+```gitignore
+audit.jsonl
+*.log
+.firstresponder.yaml.*
+```
+
+> **Workflow files must sit directly in `workflows/`.** FirstResponder does
+> not read subfolders. Use file name prefixes to group them, for example
+> `int-` for workflows that call outside systems (section 3.5 uses this).
+
+### 3.2 Pin the FirstResponder version
+
+The pipeline validates your YAML against a specific FirstResponder release.
+Use the version you run in production, set once in `.github/workflows/validate.yml`
+(`FIRSTRESPONDER_REF`). When you upgrade FirstResponder, change it in the same
+pull request as any YAML the new version needs (section 9).
+
+### 3.3 Prepare the FirstResponder host
+
+These steps assume the Docker Compose setup from the main README, in
+`/opt/firstresponder` (with `docker-compose.yml` and `.env`).
+
+1. **Make the config folder a checkout of the config repository.** Give the
+   server a read-only deploy key for the config repository, then:
+   ```bash
+   cd /opt/firstresponder
+   mv config config.before-gitops            # keep the old copy until you have checked the new one
+   git clone git@github.com:your-org/firstresponder-config.git config
+   ```
+   Compose mounts `./config` at `/config`. FirstResponder reads
+   `/config/firstresponder.yaml` and `/config/workflows/`.
+
+2. **Install the deploy script** (outside the mounted folder, so a config change
+   can never change the script):
+   ```bash
+   install -m 0755 config/ops/firstresponder-deploy.sh /usr/local/bin/firstresponder-deploy
+   ```
+
+3. **Create a deploy user that can do nothing else.** Generate an SSH key pair
+   for CI. Its public key goes in `~deploy/.ssh/authorized_keys` with a
+   *forced command*, so the key can only run the deploy script:
+   ```
+   command="sudo /usr/local/bin/firstresponder-deploy",no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding ssh-ed25519 AAAA... ci-deploy
+   ```
+   And in `/etc/sudoers.d/firstresponder-deploy`:
+   ```
+   deploy ALL=(root) NOPASSWD: /usr/local/bin/firstresponder-deploy
+   ```
+   The commit to deploy reaches the script as `SSH_ORIGINAL_COMMAND`, and the
+   script accepts nothing but a commit hash that is on `main`.
+
+4. **Repeat for staging.** Run a second FirstResponder against a test Slack
+   workspace, prepared the same way. Slack user IDs differ between workspaces,
+   so prefer email addresses in `invite_users`; IDs that do not exist in the
+   test workspace only produce setup notes in the channel.
+
+### 3.4 Continuous integration: check every change
+
+[`validate.yml`](../examples/config-as-code/github/workflows/validate.yml)
+runs on every pull request:
+
+| Check | Catches |
+|---|---|
+| `yamllint` with `key-duplicates` | Duplicate keys. YAML parsers silently keep the last one, so a duplicated `severities:` would quietly replace the first. |
+| `python -m firstresponder workflows check` | Everything FirstResponder itself would refuse at start-up: unknown keys, invalid slugs, a custom field depending on a field defined below it, a workflow rule that names a severity or field that does not exist, an invalid schedule, a template syntax error, an `http.request` URL that is not https, and so on. It needs no Slack tokens or database, and writes nothing. |
+| `gitleaks` | A token or password pasted into YAML by mistake. |
+
+Make the `validate` job a **required status check** (section 3.5), so a change
+that fails it cannot be merged.
+
+### 3.5 Approvals
+
+In the config repository's settings, protect `main`:
+
+- Require a pull request before merging, with **at least one approval**
+  (two for production-critical teams).
+- **Require review from code owners.**
+- Dismiss stale approvals when new commits are pushed.
+- Require the `validate` status check to pass.
+- Do not allow force pushes or deletions. Apply the rules to administrators too.
+
+[`CODEOWNERS`](../examples/config-as-code/github/CODEOWNERS) routes each kind
+of change to the people accountable for it:
+
+```
+*                        @your-org/incident-response-leads
+/workflows/              @your-org/incident-response-leads @your-org/security-automation
+/workflows/int-*         @your-org/security-engineering        # calls PagerDuty, Jira or other systems
+/.github/  /ops/         @your-org/platform
+```
+
+**Deploy approval.** In the repository, create two *environments*, `staging`
+and `production`. Give `production` required reviewers, for example the
+incident-response leads. A merged change then deploys to staging at once and
+waits for a second, explicit approval before it reaches production. The
+approver can try the change in the staging workspace first.
+
+### 3.6 Continuous deployment
+
+[`deploy.yml`](../examples/config-as-code/github/workflows/deploy.yml) runs
+after a merge to `main`: staging first, then production once approved. Each
+job SSHes to its host with the deploy key, and the forced command runs
+`firstresponder-deploy <commit>`. Store, per environment:
+
+| Name | Kind | Value |
+|---|---|---|
+| `DEPLOY_SSH_KEY` | secret | the CI private key from 3.3 |
+| `DEPLOY_KNOWN_HOSTS` | secret | the host's line from `ssh-keyscan your-host` |
+| `FIRSTRESPONDER_HOST` | variable | `deploy@firstresponder.internal` |
+
+[`firstresponder-deploy`](../examples/config-as-code/ops/firstresponder-deploy.sh)
+then, on the server:
+
+1. **Refuses commits that are not on `main`**, so only reviewed changes deploy.
+2. **Refuses if settings were changed in the web UI** since the last deploy
+   (section 7). Nothing is overwritten silently.
+3. **Validates the commit with the FirstResponder version running on that host**,
+   using the same image and the server's environment
+   (`workflows check --require-secrets`). A version difference between CI and
+   the server, or a secret the change needs but the server does not have yet,
+   stops the deploy here, before anything restarts.
+4. Checks the commit out and **restarts** FirstResponder. Settings are read at
+   start-up; a restart takes a few seconds.
+5. **Waits for FirstResponder to report it is running** (and, if you set
+   `HEALTH_URL`, for the web/API health check). If it does not, it **checks
+   the previous commit out again, restarts, and fails the job**.
+
+**What a restart affects.** Socket Mode reconnects on its own. Reminders that
+are already scheduled live in Slack. The webhook queue, workflow history and
+the overdue-update scheduler are kept in the database. A slash command typed
+during those few seconds fails, and the person can simply run it again. A
+workflow run that is in progress is cut short, and its run log shows it.
+Deploy outside the peak of an active SEV1 if you can.
+
+## 4. Making a change
+
+1. Create a branch and edit the YAML. The web UI's **Settings → Edit as YAML**
+   and **Workflows → Dry run** are handy for drafting, but copy the result into
+   your branch rather than saving it on the server.
+2. Check it on your machine (optional; CI does the same):
+   ```bash
+   FIRSTRESPONDER_CONFIG=$PWD/firstresponder.yaml PYTHONPATH=../FirstResponder \
+     python -m firstresponder workflows check
+   ```
+3. Open a pull request. Fill in the template: what changes for responders, and
+   how you tested it.
+4. CI reports the result on the pull request; code owners review.
+5. Merge. Staging updates in about a minute. Try it in the test workspace.
+6. Approve the `production` deployment in the pipeline.
+
+### Examples
+
+**Invite the legal team to data breach incidents.**
+```yaml
+incident_types:
+  data_breach:
+    name: Data breach
+    invite_users: [legal-oncall@example.com, U0123PRIVACY]
+```
+
+**Give every phishing incident a checklist.** Save this as
+`workflows/phishing-checklist.yaml`:
+```yaml
+id: phishing-checklist
+name: Phishing response checklist
+triggers: [incident.declared]
+when:
+  rules:
+    - {field: incident.type, is: phishing}
+steps:
+  - {action: incident.add_task, title: "Block the sender domain at the mail gateway", assignee: "{{ incident.lead }}", due_in_hours: 1}
+  - {action: incident.add_task, title: "Reset passwords for users who entered credentials", due_in_hours: 4}
+  - {action: incident.add_task, title: "Purge the lure from all mailboxes", due_in_hours: 8}
+```
+
+**Page the incident commander when a SEV1 update is overdue.** Name it
+`workflows/int-sev1-overdue-page.yaml` so security engineering reviews it, and
+add `PAGERDUTY_IC_KEY` to the server's secrets first:
+```yaml
+id: sev1-overdue-page
+name: Page the IC when a SEV1 update is overdue
+triggers: [incident.update_overdue]
+when:
+  rules: [{field: incident.severity, is: sev1}]
+steps:
+  - action: pagerduty.event
+    routing_key_env: PAGERDUTY_IC_KEY
+    summary: "{{ incident.identifier }} has had no update for {{ event.data.minutes_late }} minutes"
+```
+
+**Rename a severity.** Change `name` and keep `slug`. The slug is stored on
+past incidents and used in workflows; removing or renaming a slug that is in
+use is refused by the web UI, and workflows that name it fail validation.
+
+## 5. Reviewing a change
+
+Ask of every pull request:
+
+- **Who is affected, and are they expecting it?** New invitees, new
+  announcement channels, new people being paged.
+- **Does anything leave the organization?** Look for `webhooks`,
+  `http.request`, `pagerduty.event` and `jira.create_issue`, and check the
+  destination and what incident data the templates send. Private incidents
+  only go to webhooks with `include_private: true`.
+- **Are secrets referenced, never included?** Only variable names such as
+  `routing_key_env: PAGERDUTY_IC_KEY`.
+- **Will it fire more than intended?** Check the triggers and `when` rules, and
+  consider `once_per_incident: true` for anything that pages or opens tickets.
+- **Is the new secret in place?** A webhook, SSO setting or integration whose
+  environment variable is missing on the server stops the deploy before
+  anything restarts.
+- **Can you see it work?** Ask for a staging test, or a dry run against a
+  similar incident:
+  `python -m firstresponder workflows dry-run <id> --incident <n>` on the
+  staging host.
+
+## 6. Rolling back
+
+- **Normal path:** revert the pull request (`git revert`), get it approved and
+  merged. The pipeline deploys the previous state. This keeps history honest.
+- **Urgent:** re-run the production deploy job of the last good commit from
+  the pipeline's history, or on the server run
+  `sudo firstresponder-deploy <last-good-sha>`. Then follow up with the revert
+  so `main` matches production.
+- The deploy script already rolls back by itself if FirstResponder does not
+  come back healthy after a deploy.
+
+## 7. Emergency changes and the web UI
+
+The web UI can still edit settings. Saves there are validated, applied at
+once and recorded under **Settings → Settings history** with who changed what.
+That is useful in an emergency, but it bypasses review, so under this model:
+
+- Limit the **admin** role to a few people as break-glass access. Responders
+  and viewers cannot change settings.
+- After an emergency edit, raise a pull request with the same change; the
+  full text is in Settings history. Until that merges, the deploy script
+  refuses to deploy and lists the files that differ, so the emergency change
+  is never overwritten silently. To discard it on purpose, run the deploy once
+  with `FORCE=1`. The server's version is stashed in the server's git checkout,
+  and the text also stays in Settings history.
+- Review **Settings → Audit log** for `web.post` entries on `/settings/...`
+  as part of your regular access review.
+
+## 8. Secrets
+
+- Keep them in `.env` on the host, or inject them from your secret manager
+  (Vault, AWS Secrets Manager, 1Password Connect) into that environment.
+- A new `secret_env`, `routing_key_env`, `email_env`/`token_env` or
+  `client_secret_env` needs its variable on the server **before** the change
+  is deployed, then a restart. The deploy-time check
+  (`workflows check --require-secrets`) lists any that are missing and stops.
+- CI never needs FirstResponder secrets. It only needs the deploy key.
+
+## 9. Upgrading FirstResponder
+
+1. In a pull request, set `FIRSTRESPONDER_REF` in `validate.yml` to the new
+   release. CI now validates your current YAML against it. Fix anything the
+   release notes or the check flag.
+2. Upgrade staging (pull or build the new image, `docker compose up -d`), then
+   merge. The deploy to staging validates again with the new version.
+3. Upgrade production the same way, then approve the production deploy.
+   Database migrations run on their own at start-up; back up the database
+   first.
+
+## 10. Troubleshooting
+
+| Message | Meaning |
+|---|---|
+| `slash_command must be one lowercase word starting with /` | The setting is not of the form `/ir`. |
+| `... .when.rules[0]: ['sev9'] are not valid for incident.severity; use slugs from firstresponder.yaml` | A workflow names a severity, type or status slug that is not defined. |
+| `custom_fields.x.show_when.fields.y: must name a custom field defined above this one` | Field order matters: move the controlling field up. |
+| `two workflows have the id 'x'` | Workflow IDs must be unique across all files. |
+| `Missing environment variables ... PD_KEY (used by workflow page)` (deploy) | The change refers to a secret the server does not have. Add it to the server's environment and restart, then deploy again. |
+| Deploy stops with "Settings were changed on the server" | Someone saved in the web UI. See section 7. |
+| Deploy rolled back: "did not report it was running" | FirstResponder failed to start with the new settings. The job log includes the service log. Most often a missing secret or a Slack app change (for example a new slash command that is not in the Slack app yet). |
+
+## 11. Current limitations
+
+- **No read-only settings mode yet.** The web UI's settings pages stay
+  editable for admins, and the deploy script's drift check catches the result.
+- **Settings apply on restart.** A pipeline deploy restarts the service (a few
+  seconds), because FirstResponder does not watch its files for changes.
+- **The checks are static.** CI validates structure and references; it cannot
+  run a workflow against real incidents without a database. Use staging and
+  `workflows dry-run` there.

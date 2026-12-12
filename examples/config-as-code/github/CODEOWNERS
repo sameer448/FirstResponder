@@ -1,0 +1,16 @@
+# .github/CODEOWNERS in your config repository. With "Require review from code
+# owners" on, a change needs approval from the owners of every file it touches.
+# Later lines win for the files they match.
+
+# Settings: incident types, invitees, severities, fields, webhooks, SSO.
+*                          @your-org/incident-response-leads
+
+# Workflows change what happens automatically during incidents.
+/workflows/                @your-org/incident-response-leads @your-org/security-automation
+
+# Workflows that reach other systems (PagerDuty, Jira, http.request) are named int-*.yaml.
+/workflows/int-*           @your-org/security-engineering @your-org/security-automation
+
+# The pipeline and deploy script.
+/.github/                  @your-org/platform
+/ops/                      @your-org/platform

@@ -1,0 +1,55 @@
+# .github/workflows/validate.yml in your config repository.
+# Checks every pull request. Make the "validate" job a required status check.
+name: Validate FirstResponder config
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  FIRSTRESPONDER_REPO: your-org/FirstResponder   # where you get FirstResponder from
+  FIRSTRESPONDER_REF: v0.6.0                     # the version you run in production
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the config
+        uses: actions/checkout@v4
+
+      - name: Check out FirstResponder ${{ env.FIRSTRESPONDER_REF }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.FIRSTRESPONDER_REPO }}
+          ref: ${{ env.FIRSTRESPONDER_REF }}
+          path: .firstresponder
+          # Only needed if that repository is private: a read-only fine-grained token.
+          token: ${{ secrets.FIRSTRESPONDER_REPO_TOKEN || github.token }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .firstresponder/requirements.txt
+
+      - name: Install
+        run: pip install -r .firstresponder/requirements.txt yamllint==1.35.1
+
+      - name: Lint YAML (duplicate keys are silently accepted by YAML parsers)
+        run: yamllint --strict firstresponder.yaml workflows/
+
+      - name: Validate settings and workflows
+        env:
+          FIRSTRESPONDER_CONFIG: ${{ github.workspace }}/firstresponder.yaml
+          PYTHONPATH: ${{ github.workspace }}/.firstresponder
+        run: python -m firstresponder workflows check
+
+      - name: Scan for secrets
+        run: |
+          docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.18.4 \
+            detect --source /repo --no-git --redact --verbose

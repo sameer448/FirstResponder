@@ -437,3 +437,32 @@ class DryRunApiCliTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RequireSecretsTest(unittest.TestCase):
+    def test_check_reports_missing_secrets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "workflows").mkdir()
+            (root / "firstresponder.yaml").write_text(textwrap.dedent("""\
+                webhooks:
+                  - {name: siem, url: "https://siem.example.com/x", secret_env: SIEM_SECRET}
+                """), encoding="utf-8")
+            (root / "workflows" / "page.yaml").write_text(textwrap.dedent("""\
+                id: page
+                triggers: [incident.declared]
+                steps:
+                  - {action: pagerduty.event, routing_key_env: PD_KEY, summary: x}
+                """), encoding="utf-8")
+            env = {"FIRSTRESPONDER_CONFIG": str(root / "firstresponder.yaml")}
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(out):
+                main(["workflows", "check"])  # structure only: passes without secrets
+                with self.assertRaises(SystemExit) as caught:
+                    main(["workflows", "check", "--require-secrets"])
+            self.assertIn("PD_KEY  (used by workflow page)", str(caught.exception))
+            self.assertIn("SIEM_SECRET  (used by webhook siem)", str(caught.exception))
+            with mock.patch.dict(os.environ, {**env, "PD_KEY": "x", "SIEM_SECRET": "y"}), \
+                    contextlib.redirect_stdout(out):
+                main(["workflows", "check", "--require-secrets"])
+            self.assertIn("All referenced secrets are set.", out.getvalue())

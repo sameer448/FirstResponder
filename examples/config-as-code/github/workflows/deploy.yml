@@ -1,0 +1,52 @@
+# .github/workflows/deploy.yml in your config repository.
+# After a merge to main: deploy to staging, then wait for approval and deploy to
+# production. Create the "staging" and "production" environments in the
+# repository settings and give "production" required reviewers.
+name: Deploy FirstResponder config
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:          # re-run a deploy (e.g. of an earlier commit) by hand
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firstresponder-deploy   # never two deploys at once
+  cancel-in-progress: false
+
+jobs:
+  staging:
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 10
+    steps:
+      - name: Deploy ${{ github.sha }} to staging
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          HOST: ${{ vars.FIRSTRESPONDER_HOST }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_ed25519 && chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          # The key's forced command runs firstresponder-deploy; this argument is the commit.
+          ssh -o BatchMode=yes "$HOST" "${{ github.sha }}"
+
+  production:
+    needs: staging
+    runs-on: ubuntu-latest
+    environment: production      # waits here for an approver
+    timeout-minutes: 10
+    steps:
+      - name: Deploy ${{ github.sha }} to production
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          HOST: ${{ vars.FIRSTRESPONDER_HOST }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_ed25519 && chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh -o BatchMode=yes "$HOST" "${{ github.sha }}"
