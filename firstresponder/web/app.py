@@ -820,6 +820,17 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
         rows = [r for r in repo.runs(limit=200) if r.incident_id is None or r.incident_id in visible]
         return render(request, view, "runs.html", rows=rows)
 
+    @action("/runs/{run_id:int}/cancel", "responder")
+    def cancel_run(request, view, form, run_id: int):
+        run = repo.get_run(run_id)
+        if run is None or (run.incident_id is not None and not can_see(view, repo.get(run.incident_id))):
+            raise HTTPException(404, "No such workflow run")
+        if engine().cancel(run_id, view.actor):
+            flash(view, "Cancelled the run.")
+        else:
+            flash(view, "Only a waiting run can be cancelled; this one is running or has finished.", "error")
+        return back(f"/incidents/{run.incident_id}?tab=workflows" if run.incident_id else "/runs")
+
     @action("/runs/{run_id:int}/resolve", "responder")
     def resolve_run(request, view, form, run_id: int):
         run = repo.get_run(run_id)

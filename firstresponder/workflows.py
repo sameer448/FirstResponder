@@ -1132,7 +1132,8 @@ class WorkflowEngine:
     def _already_ran(self, wf: Workflow, incident_id: int) -> bool:
         if not wf.once_per_incident:
             return False
-        return any(r.status != "failed" for r in self.repo.runs(incident_id=incident_id, workflow_id=wf.id, limit=20))
+        return any(r.status not in ("failed", "cancelled")
+                   for r in self.repo.runs(incident_id=incident_id, workflow_id=wf.id, limit=20))
 
     def run_manual(self, workflow_id: str, incident_id: int, actor: str) -> str:
         wf = self.get(workflow_id)
@@ -1171,10 +1172,24 @@ class WorkflowEngine:
         scope = SimpleNamespace(service=self.service, session=self.session, session_private=self.session_private,
                                 env=self.env, actor=ACTOR_PREFIX + run.workflow_id)
         i, failed = run.next_step, False
+        # A retry or a resume after a stop happens later than the event that queued the run.
+        # If the incident was open then and is resolved now, carrying on could page someone
+        # or open a ticket for an incident that is over: cancel instead. (Runs that a
+        # resolve itself started, e.g. closing the alert, were queued with it resolved.)
+        if run.steps and run.incident_id and not (ctx.get("incident") or {}).get("resolved_at"):
+            inc = self.repo.get(run.incident_id)
+            if inc is not None and not inc.is_open:
+                self._cancel_running(run_id, owner, entries, i, steps,
+                                     "the incident was resolved before this run could finish")
+                return
         while i < len(steps):
             if self._stop.is_set():  # shutting down: hand the run back, it resumes at this step
                 self.repo.save_run(run_id, owner, status="queued", steps=entries, next_step=i,
                                    available_at=None, lease_owner=None, lease_until=None)
+                return
+            current = self.get(run.workflow_id)
+            if current is None or not current.enabled:
+                self._cancel_running(run_id, owner, entries, i, steps, "the workflow was switched off or removed")
                 return
             step = steps[i]
             entry = entries[i] if i < len(entries) else {"step": i, "action": step["action"],
@@ -1222,6 +1237,43 @@ class WorkflowEngine:
                 return
         self._finish(run_id, owner, entries, i, failed)
 
+    @staticmethod
+    def _mark_cancelled(entries: list, i: int, steps: list, reason: str) -> list:
+        entries = [dict(e) for e in entries]
+        entry = entries[i] if i < len(entries) else {"step": i, "action": steps[i]["action"] if i < len(steps) else "",
+                                                     "name": (steps[i].get("name", "") if i < len(steps) else "")}
+        entry["status"], entry["error"] = "cancelled", reason
+        entry.pop("retry_at", None)
+        entries[i:i + 1] = [entry]
+        return entries
+
+    def _cancel_running(self, run_id, owner, entries, i, steps, reason: str) -> None:
+        log.info("Workflow run %s cancelled: %s", run_id, reason)
+        self.repo.save_run(run_id, owner, status="cancelled", steps=self._mark_cancelled(entries, i, steps, reason),
+                           next_step=i, finished_at=self.clock(), lease_owner=None, lease_until=None,
+                           available_at=None, once_key=None)
+
+    def cancel(self, run_id: int, actor: str, reason: str | None = None) -> bool:
+        """Cancel a run that is waiting: queued (including waiting to retry) or needing
+        attention. A run in the middle of a step cannot be stopped. True if cancelled."""
+        run = self.repo.get_run(run_id)
+        if run is None or run.status not in ("queued", "needs_attention"):
+            return False
+        steps = (run.definition or {}).get("steps") or []
+        entries = self._mark_cancelled(run.steps or [], run.next_step, steps, reason or f"cancelled by {actor}")
+        return self.repo.update_run_if(run_id, where_status=run.status, status="cancelled", steps=entries,
+                                       finished_at=self.clock(), available_at=None, once_key=None)
+
+    def cancel_switched_off(self) -> int:
+        """Cancel waiting runs of workflows that were switched off or removed."""
+        live = {w.id for w in self.workflows if w.enabled}
+        count = 0
+        for run in self.repo.runs_with_status(("queued", "needs_attention")):
+            if run.workflow_id not in live and self.cancel(run.id, "FirstResponder",
+                                                           "the workflow was switched off or removed"):
+                count += 1
+        return count
+
     def _finish(self, run_id: int, owner: str, entries: list, next_step: int, failed: bool) -> None:
         had_errors = any(e.get("status") == "failed" for e in entries)
         status = "failed" if failed else ("partial" if had_errors else "succeeded")
@@ -1247,10 +1299,21 @@ class WorkflowEngine:
             steps = (run.definition or {}).get("steps") or []
             i = run.next_step
             in_flight = i < len(entries) and entries[i].get("status") == "running"
-            if in_flight and not (i < len(steps) and repeat_safe(steps[i])):
+            safe = in_flight and i < len(steps) and repeat_safe(steps[i])
+            if safe:
+                limit = steps[i].get("retries")
+                limit = 1 + (DEFAULT_RETRIES if limit is None else limit)
+                if int(entries[i].get("attempts", 1)) >= limit:
+                    # Interrupted on every attempt: perhaps the step itself brings the process down.
+                    # Stop repeating it and let a person decide.
+                    safe = False
+            if in_flight and not safe:
                 entries[i]["status"] = "unknown"
                 entries[i]["error"] = ("FirstResponder stopped while this step was running, so it may or may not "
                                        "have happened. Check, then retry or skip it.")
+                if int(entries[i].get("attempts", 1)) > 1 and i < len(steps) and repeat_safe(steps[i]):
+                    entries[i]["error"] = (f"FirstResponder stopped during this step on all {entries[i]['attempts']} "
+                                           "attempts, so it is no longer repeated on its own. Retry, skip or stop it.")
                 if self.repo.update_run_if(run.id, where_status="running", where_owner=run.lease_owner,
                                            status="needs_attention", steps=entries, lease_owner=None,
                                            lease_until=None):
@@ -1320,6 +1383,7 @@ class WorkflowEngine:
             return
         try:
             self.recover()
+            self.cancel_switched_off()
             self.dispatch_pending()
         except Exception:
             log.exception("Workflow maintenance failed")

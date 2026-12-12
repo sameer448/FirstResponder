@@ -110,6 +110,12 @@
 
 {% macro run_steps(r) -%}
 {% for s in r.steps %}<div>{{ s.get('action') }}: {{ s.get('status') }}{% if s.get('attempts', 1) > 1 %} (attempt {{ s.get('attempts') }}){% endif %}{% if s.get('detail') or s.get('error') %} <span class="muted">({{ s.get('detail') or s.get('error') }})</span>{% endif %}{% if s.get('retry_at') and s.get('status') == 'retrying' %} <span class="muted">next try {{ s.get('retry_at') | local }}</span>{% endif %}{% if s.get('decision') %} <span class="muted">· {{ s.get('decision') }}</span>{% endif %}</div>{% endfor %}
+{% if r.status == 'queued' and view.can('responder') %}
+<form method="post" action="/runs/{{ r.id }}/cancel" class="inline run-decision">
+  {{ csrf_field() }}
+  <button class="btn small danger" title="Do not run the rest of this workflow">Cancel run</button>
+</form>
+{% endif %}
 {% if r.status == 'needs_attention' and view.can('responder') %}
 <form method="post" action="/runs/{{ r.id }}/resolve" class="inline run-decision">
   {{ csrf_field() }}

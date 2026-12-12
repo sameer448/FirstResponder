@@ -709,7 +709,17 @@ Each step is recorded as it starts and as it ends, so:
   through the API): **Retry step**, **Skip step** (it already happened; go on),
   or **Stop run**.
 - **A run uses the workflow as it was when the run was queued.** Editing the
-  workflow changes later runs only.
+  workflow changes later runs only, but **switching it off (or removing it)
+  cancels its waiting runs**, and a worker checks before every step.
+- **A late retry never acts on a resolved incident.** If an incident was open
+  when a run was queued and is resolved by the time a retry (or a resume
+  after a restart) comes round, the run is cancelled rather than paging
+  someone or opening a ticket for an incident that is over. Runs that the
+  resolve itself started (closing an alert, say) still retry.
+- **A step that keeps bringing FirstResponder down is not repeated forever.**
+  After its retry limit it waits for a person like any interrupted step.
+- **Waiting runs can be cancelled:** **Cancel run** under Workflow runs, or
+  `POST /api/v1/workflow_runs/{id}/cancel`.
 - **`once_per_incident` holds even when two events arrive at the same
   moment**: the database accepts one run per workflow and incident. A run
   that fails frees the slot, so the workflow can run again.
@@ -762,7 +772,9 @@ Each run is recorded with a log of its steps (status, attempts, result or
 error). List the runs with `GET /api/v1/workflow_runs?incident_id=4`. A run's
 status is `queued` (waiting, or waiting to retry), `running`, `succeeded`,
 `partial` (a step marked `continue_on_error` failed), `failed`,
-`needs_attention` (see above) or `interrupted` (it was running when
+`needs_attention` (see above), `cancelled` (by a person, because the workflow
+was switched off, or because the incident was resolved before a retry) or
+`interrupted` (it was running when
 FirstResponder was upgraded to 0.11, and is not run again).
 
 ## REST API
@@ -789,6 +801,7 @@ Keys are shown once and stored only as a hash. Send them as
 | `GET /api/v1/workflows` | read | Loaded workflows |
 | `GET /api/v1/workflow_runs?incident_id=&workflow_id=` | read | Workflow runs with their step logs |
 | `GET /api/v1/workflow_runs/{id}` | read | One run |
+| `POST /api/v1/workflow_runs/{id}/cancel` | write | Cancel a waiting run (409 if it is running or finished) |
 | `POST /api/v1/workflow_runs/{id}/resolve` | write | Decide on a run that needs attention: `{"decision": "retry" \| "skip" \| "stop"}` (409 if it is not waiting) |
 | `POST /api/v1/incidents` | write | Declare (needs `lead`, a Slack user ID). The channel is set up exactly as from Slack |
 | `POST /api/v1/incidents/{id}/updates` | write | Post an update; fields you leave out keep their values |
