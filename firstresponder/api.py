@@ -73,6 +73,10 @@ class TaskPatch(BaseModel):
     done: bool
 
 
+class RunDecisionIn(BaseModel):
+    decision: str = Field(pattern="^(retry|skip|stop)$")
+
+
 class RolesIn(BaseModel):
     lead: str | None = None
     roles: dict[str, str | None] = Field(default_factory=dict)
@@ -221,12 +225,38 @@ def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None
                   limit: int = Query(50, ge=1, le=200), key=Depends(reader)):
         rows = [r for r in repo.runs(incident_id=incident_id, workflow_id=workflow_id, limit=limit)
                 if r.incident_id is None or visible(repo.get(r.incident_id), key)]
-        return {"runs": [
-            {"id": r.id, "workflow_id": r.workflow_id, "trigger": r.trigger, "event_id": r.event_id,
-             "incident_id": r.incident_id, "triggered_by": r.actor, "status": r.status, "steps": r.steps,
-             "started_at": r.started_at.isoformat(), "finished_at": r.finished_at.isoformat() if r.finished_at else None}
-            for r in rows
-        ]}
+        return {"runs": [run_dict(r) for r in rows]}
+
+    def run_dict(r) -> dict:
+        def iso(dt):
+            return dt.isoformat() if dt else None
+
+        return {"id": r.id, "workflow_id": r.workflow_id, "trigger": r.trigger, "event_id": r.event_id,
+                "incident_id": r.incident_id, "triggered_by": r.actor, "status": r.status, "steps": r.steps,
+                "next_step": r.next_step, "next_attempt_at": iso(r.available_at) if r.status == "queued" else None,
+                "started_at": iso(r.started_at), "finished_at": iso(r.finished_at)}
+
+    def load_run(run_id: int, key):
+        r = repo.get_run(run_id)
+        if r is None or (r.incident_id is not None and not visible(repo.get(r.incident_id), key)):
+            raise HTTPException(404, "No such workflow run")
+        return r
+
+    @app.get("/api/v1/workflow_runs/{run_id}")
+    def get_run(run_id: int, key=Depends(reader)):
+        return {"run": run_dict(load_run(run_id, key))}
+
+    @app.post("/api/v1/workflow_runs/{run_id}/resolve")
+    def resolve_run(run_id: int, body: RunDecisionIn, key=Depends(writer)):
+        """Decide on a run that needs attention: retry the interrupted step, skip it, or stop the run."""
+        load_run(run_id, key)
+        if engine is None:
+            raise HTTPException(503, "Workflows are not running")
+        try:
+            message = engine.resolve(run_id, body.decision, actor(key))
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from None
+        return {"message": message, "run": run_dict(repo.get_run(run_id))}
 
     @app.post("/api/v1/incidents", status_code=201)
     def declare(body: DeclareIn, key=Depends(writer)):

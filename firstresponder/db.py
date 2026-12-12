@@ -5,7 +5,8 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, JSON, String, Text, create_engine, delete, func, select
+from sqlalchemy import (Boolean, DateTime, ForeignKey, Integer, JSON, String, Text, UniqueConstraint, create_engine,
+                        delete, func, select, update)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -75,6 +76,8 @@ class Event(Base):
     actor: Mapped[str | None] = mapped_column(String(64), nullable=True)
     data: Mapped[dict] = mapped_column(JSON, default=dict)
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # When the workflow engine turned this event into queued runs (NULL: not yet; a restart picks it up).
+    dispatched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
 
 
 class WebhookDelivery(Base):
@@ -92,9 +95,17 @@ class WebhookDelivery(Base):
 
 
 class WorkflowRun(Base):
-    """One run of a workflow whose trigger and conditions matched, with a log of its steps."""
+    """One run of a workflow whose trigger and conditions matched, with a log of its steps.
+
+    Runs are queued in the database and executed by worker threads, so a restart
+    never loses one. status: queued | running | succeeded | partial | failed |
+    needs_attention | interrupted (running when upgraded from a version without
+    durable runs). definition and context are what the run was queued with, so
+    editing a workflow never changes a run that already started."""
 
     __tablename__ = "workflow_runs"
+    __table_args__ = (UniqueConstraint("event_id", "workflow_id", name="uq_workflow_runs_event_workflow"),
+                      UniqueConstraint("once_key", name="uq_workflow_runs_once_key"))
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     workflow_id: Mapped[str] = mapped_column(String(64), index=True)
@@ -102,10 +113,18 @@ class WorkflowRun(Base):
     event_id: Mapped[int | None] = mapped_column(ForeignKey("events.id"), nullable=True)
     incident_id: Mapped[int | None] = mapped_column(ForeignKey("incidents.id"), index=True, nullable=True)
     actor: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    status: Mapped[str] = mapped_column(String(16))  # running | succeeded | failed
+    status: Mapped[str] = mapped_column(String(16), index=True)
     steps: Mapped[list] = mapped_column(JSON, default=list)
-    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))   # when the run was queued
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    definition: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    context: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    next_step: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    available_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lease_owner: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # "<workflow>:<incident>" while a once_per_incident run holds its slot (released if it fails).
+    once_key: Mapped[str | None] = mapped_column(String(120), nullable=True)
 
 
 class ApiKey(Base):
@@ -448,19 +467,93 @@ class Repository:
 
     # ---- workflow runs --------------------------------------------------------
 
-    def start_run(self, *, workflow_id: str, trigger: str, event_id: int | None, incident_id: int | None,
-                  actor: str | None, at: datetime) -> int:
-        with self._session.begin() as s:
-            run = WorkflowRun(workflow_id=workflow_id, trigger=trigger, event_id=event_id, incident_id=incident_id,
-                              actor=actor, status="running", steps=[], started_at=at)
-            s.add(run)
-            s.flush()
-            return run.id
+    # ---- durable workflow runs ------------------------------------------------------------------
 
-    def finish_run(self, run_id: int, *, status: str, steps: list, at: datetime) -> None:
+    def _insert_ignore(self, table, values: dict):
+        """INSERT that does nothing on a unique conflict; returns the new id or None."""
+        if self.engine.dialect.name == "postgresql":
+            from sqlalchemy.dialects.postgresql import insert
+        else:
+            from sqlalchemy.dialects.sqlite import insert
+        return insert(table).values(**values).on_conflict_do_nothing().returning(table.id)
+
+    def enqueue_runs(self, runs: list[dict], *, event_id: int | None = None, at: datetime | None = None) -> list[int]:
+        """Queue runs (skipping any that would duplicate a run of the same event and
+        workflow, or take a once-per-incident slot that is held), and mark the event
+        dispatched, in one transaction. Returns the ids of the runs created."""
+        created = []
         with self._session.begin() as s:
+            for values in runs:
+                run_id = s.execute(self._insert_ignore(WorkflowRun, {
+                    "status": "queued", "steps": [], "next_step": 0, "event_id": event_id, **values})).scalar()
+                if run_id is not None:
+                    created.append(run_id)
+            if event_id is not None:
+                s.execute(update(Event).where(Event.id == event_id, Event.dispatched_at.is_(None))
+                          .values(dispatched_at=at))
+        return created
+
+    def undispatched_events(self, since: datetime, limit: int = 100) -> list[Event]:
+        with self._session() as s:
+            rows = list(s.scalars(select(Event).where(Event.dispatched_at.is_(None), Event.occurred_at >= since)
+                                  .order_by(Event.id).limit(limit)).all())
+        for r in rows:
+            r.occurred_at = _utc(r.occurred_at)
+        return rows
+
+    def skip_stale_events(self, before: datetime, at: datetime) -> int:
+        """Mark events too old to dispatch after an outage as handled, without running anything."""
+        with self._session.begin() as s:
+            return s.execute(update(Event).where(Event.dispatched_at.is_(None), Event.occurred_at < before)
+                             .values(dispatched_at=at)).rowcount
+
+    def get_run(self, run_id: int) -> WorkflowRun | None:
+        with self._session() as s:
             run = s.get(WorkflowRun, run_id)
-            run.status, run.steps, run.finished_at = status, steps, at
+        if run is not None:
+            for attr in ("started_at", "finished_at", "available_at", "lease_until"):
+                setattr(run, attr, _utc(getattr(run, attr)))
+        return run
+
+    def due_run_ids(self, now: datetime, limit: int = 10) -> list[int]:
+        with self._session() as s:
+            return list(s.scalars(select(WorkflowRun.id).where(
+                WorkflowRun.status == "queued",
+                (WorkflowRun.available_at.is_(None)) | (WorkflowRun.available_at <= now))
+                .order_by(WorkflowRun.id).limit(limit)).all())
+
+    def claim_run(self, run_id: int, owner: str, *, now: datetime, lease_until: datetime) -> bool:
+        """Take a queued, due run. Exactly one caller wins, whatever the number of workers."""
+        with self._session.begin() as s:
+            return s.execute(update(WorkflowRun).where(
+                WorkflowRun.id == run_id, WorkflowRun.status == "queued",
+                (WorkflowRun.available_at.is_(None)) | (WorkflowRun.available_at <= now))
+                .values(status="running", lease_owner=owner, lease_until=lease_until)).rowcount == 1
+
+    def save_run(self, run_id: int, owner: str, **values) -> bool:
+        """Update a run this worker holds. False if the claim was lost (another
+        worker recovered it), in which case nothing is written."""
+        with self._session.begin() as s:
+            return s.execute(update(WorkflowRun).where(
+                WorkflowRun.id == run_id, WorkflowRun.status == "running", WorkflowRun.lease_owner == owner)
+                .values(**values)).rowcount == 1
+
+    def expired_runs(self, now: datetime, limit: int = 20) -> list[WorkflowRun]:
+        with self._session() as s:
+            rows = list(s.scalars(select(WorkflowRun).where(WorkflowRun.status == "running",
+                                                            WorkflowRun.lease_until < now)
+                                  .order_by(WorkflowRun.id).limit(limit)).all())
+        for r in rows:
+            r.started_at, r.lease_until = _utc(r.started_at), _utc(r.lease_until)
+        return rows
+
+    def update_run_if(self, run_id: int, *, where_status: str, where_owner: str | None = None, **values) -> bool:
+        """Change a run only if it is still in where_status (and, if given, held by where_owner)."""
+        query = update(WorkflowRun).where(WorkflowRun.id == run_id, WorkflowRun.status == where_status)
+        if where_owner is not None:
+            query = query.where(WorkflowRun.lease_owner == where_owner)
+        with self._session.begin() as s:
+            return s.execute(query.values(**values)).rowcount == 1
 
     def runs(self, *, incident_id: int | None = None, workflow_id: str | None = None,
              limit: int = 50) -> list[WorkflowRun]:

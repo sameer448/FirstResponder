@@ -302,6 +302,7 @@ def cmd_run(_args) -> None:
     audit = Audit(repo, file=_audit_file(config), log_views=config.audit.log_views)
     scheduler = Scheduler(service, engine)
     scheduler.start()
+    engine.start()  # workflow workers: run queued runs, resume interrupted ones
     enabled = [w.id for w in workflows if w.enabled]
     log.info("Loaded %d workflow(s) from %s%s", len(workflows), workflow_dir,
              f": {', '.join(enabled)}" if enabled else "")
@@ -354,6 +355,7 @@ def cmd_run(_args) -> None:
         uvicorn.run(app, host=config.api.host, port=config.api.port, log_level="warning")
     finally:
         scheduler.stop()
+        engine.stop()
         dispatcher.stop()
         handler.close()
 

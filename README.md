@@ -569,10 +569,45 @@ commander through PagerDuty. See `examples/workflows/`.
 | `linear.create_issue` | `api_key_env` (a personal API key `lin_api_…`, or an OAuth token), `team_id` (the team's UUID), `title`; `description` (Markdown), `priority` (0 none, 1 urgent, 2 high, 3 medium, 4 low), `label_ids`, `project_id`, `post_link` (default true), `save_to_field` |
 | `opsgenie.alert` | `api_key_env` (an Opsgenie API integration key); `alert_action` (create, acknowledge, close; default create), `message` (needed to create), `alias` (default the incident identifier, so later steps acknowledge or close the same alert), `priority` (P1–P5, default P3), `description`, `responders` (e.g. `{type: team, name: SecOps}`; types team, user, escalation, schedule), `tags`, `note`, `region` (us or eu) |
 | `incident.attach_runbook` | `runbook` (a runbook id). Does nothing if it is already attached |
-| `http.request` | `url`; `method` (default POST), `json` or `body`, `headers`, `headers_from_env`, `timeout` (seconds) |
+| `http.request` | `url`; `method` (default POST), `json` or `body`, `headers`, `headers_from_env`, `timeout` (seconds), `safe_to_repeat` (true if the receiving end de-duplicates, so the call may be retried after a timeout or server error) |
 
-Every step can have a `name` and `continue_on_error: true`. Otherwise the
-first failing step stops the run.
+Every step can have a `name`, `continue_on_error: true` (otherwise the first
+failing step stops the run) and `retries` (0–5, default 2).
+
+### How runs survive restarts and failures
+
+A run is saved in the database the moment its trigger fires, in the same
+transaction that marks the event as handled, and worker threads carry it out.
+Each step is recorded as it starts and as it ends, so:
+
+- **A restart never loses a run.** Queued runs wait in the database; a run in
+  progress resumes at the step where it stopped, without repeating the steps
+  it finished. (A run's worker holds it for up to 5 minutes; after a crash it
+  is picked up once that time runs out.) Events stored just before a crash are
+  turned into runs when FirstResponder starts again, if they are less than 6
+  hours old.
+- **Temporary failures are retried**, after about 10 s, 1 min and 5 min, or
+  later if the service sends `Retry-After`:
+  - a rate limit (HTTP 429, Slack `ratelimited`) or a connection that never
+    opened, for any action, because the request certainly did not happen;
+  - a server error (5xx) or a timeout only for actions that are **safe to
+    repeat**: `pagerduty.event` and `opsgenie.alert` (de-duplicated by their
+    key or alias), `slack.invite`, `incident.set_field`,
+    `incident.assign_role`, `incident.attach_runbook`, and `http.request`
+    with `safe_to_repeat: true`. Posting a message or creating a Jira or
+    Linear issue is not retried after a server error, because it may have
+    gone through.
+- **A step cut off in the middle** is repeated if it is safe to repeat.
+  Otherwise FirstResponder cannot know whether it happened, so the run stops
+  as **needs attention**: a note goes to the incident channel and timeline,
+  and anyone with the responder role decides under **Workflow runs** (or
+  through the API): **Retry step**, **Skip step** (it already happened; go on),
+  or **Stop run**.
+- **A run uses the workflow as it was when the run was queued.** Editing the
+  workflow changes later runs only.
+- **`once_per_incident` holds even when two events arrive at the same
+  moment**: the database accepts one run per workflow and incident. A run
+  that fails frees the slot, so the workflow can run again.
 
 **Templates.** Text settings can include `{{ ... }}`. The variables are
 `incident` (the same fields as the API), `event` (`type`, `actor`, `data`)
@@ -618,9 +653,12 @@ is wrong. The error names the file, the workflow and the step.
 `dry-run` shows whether each rule holds and every step with its templates
 filled in, without doing anything.
 
-Each run is recorded with a log of its steps. List the runs with
-`GET /api/v1/workflow_runs?incident_id=4`. A run's status is `succeeded`,
-`partial` (a step marked `continue_on_error` failed) or `failed`.
+Each run is recorded with a log of its steps (status, attempts, result or
+error). List the runs with `GET /api/v1/workflow_runs?incident_id=4`. A run's
+status is `queued` (waiting, or waiting to retry), `running`, `succeeded`,
+`partial` (a step marked `continue_on_error` failed), `failed`,
+`needs_attention` (see above) or `interrupted` (it was running when
+FirstResponder was upgraded to 0.11, and is not run again).
 
 ## REST API
 
@@ -645,6 +683,8 @@ Keys are shown once and stored only as a hash. Send them as
 | `GET /api/v1/events?after=&incident_id=` | read | The event log, for polling consumers |
 | `GET /api/v1/workflows` | read | Loaded workflows |
 | `GET /api/v1/workflow_runs?incident_id=&workflow_id=` | read | Workflow runs with their step logs |
+| `GET /api/v1/workflow_runs/{id}` | read | One run |
+| `POST /api/v1/workflow_runs/{id}/resolve` | write | Decide on a run that needs attention: `{"decision": "retry" \| "skip" \| "stop"}` (409 if it is not waiting) |
 | `POST /api/v1/incidents` | write | Declare (needs `lead`, a Slack user ID). The channel is set up exactly as from Slack |
 | `POST /api/v1/incidents/{id}/updates` | write | Post an update; fields you leave out keep their values |
 | `POST /api/v1/incidents/{id}/notes` | write | Add a timeline note |
@@ -737,6 +777,7 @@ of the host only.
 - [x] Phase 6: retrospectives in the channel; optional AI catch-ups and summaries (redacted, drafts only)
 - [x] Config as code: read-only "managed in git" mode; GitHub and GitLab pipelines; deploys over SSH or to AWS ECS
 - [x] Metrics page and CSV/API export; runbooks; Opsgenie and Linear actions
+- [x] Reliable workflows: runs queued in the database, resumed after a restart, retried on temporary failures, interrupted steps decided by a person
 - [ ] Next: computed fields and nested conditions; status page; Google Meet; Microsoft Teams
 - [ ] Later: regulatory clocks (GDPR, SEC, HIPAA) with business-day deadlines
 

@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "macros.html" import sev, status, person, avatar, task_box, csrf_field, icon, private_pill with context %}
+{% from "macros.html" import sev, status, person, avatar, task_box, csrf_field, icon, private_pill, run_status, run_steps with context %}
 {% block title %}{{ ident(inc) }} {{ inc.name }}{% endblock %}
 {% block crumbs %}<a href="/incidents">Incidents</a><span class="sep">/</span><span class="here">{{ ident(inc) }}</span>{% endblock %}
 {% block topactions %}
@@ -170,9 +170,9 @@
         <tbody>
         {% for r in runs %}
         <tr><td><code>{{ r.workflow_id }}</code></td><td class="small">{{ r.trigger }}</td>
-            <td><span class="pill {{ 'ok' if r.status == 'succeeded' else ('warn' if r.status in ('partial', 'running') else 'err') }}">{{ r.status }}</span></td>
+            <td>{{ run_status(r) }}</td>
             <td class="nowrap muted">{{ r.started_at | local }}</td>
-            <td class="small">{% for s in r.steps %}<div>{{ s.get('action') }}: {{ s.get('status') }}{% if s.get('detail') or s.get('error') %} <span class="muted">({{ s.get('detail') or s.get('error') }})</span>{% endif %}</div>{% endfor %}</td></tr>
+            <td class="small">{{ run_steps(r) }}</td></tr>
         {% endfor %}
         </tbody>
       </table>

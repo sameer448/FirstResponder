@@ -1,9 +1,9 @@
 {% extends "base.html" %}
-{% from "macros.html" import icon with context %}
+{% from "macros.html" import icon, run_status, run_steps with context %}
 {% block title %}Workflow runs{% endblock %}
 {% block crumbs %}<span class="here">Workflow runs</span>{% endblock %}
 {% block body %}
-<div class="head"><div><h1>Workflow runs</h1><div class="sub">The last 200 runs and the result of every step.{% if view.can('admin') %} Manage workflows under <a href="/settings/workflows">Settings</a>.{% endif %}</div></div></div>
+<div class="head"><div><h1>Workflow runs</h1><div class="sub">The last 200 runs and the result of every step. Runs are queued and resumed after a restart; a run that was interrupted in the middle of a step it cannot safely repeat waits for you to retry it, skip it, or stop it.{% if view.can('admin') %} Manage workflows under <a href="/settings/workflows">Settings</a>.{% endif %}</div></div></div>
 <div class="card flush">
   {% if rows %}
   <table>
@@ -13,9 +13,9 @@
     <tr><td><code>{{ r.workflow_id }}</code><div class="meta">by {{ r.actor | person }}</div></td>
         <td>{% if r.incident_id %}<a class="inc-id" href="/incidents/{{ r.incident_id }}?tab=workflows">{{ config.identifier_prefix }}-{{ r.incident_id }}</a>{% endif %}</td>
         <td class="small">{{ r.trigger }}</td>
-        <td><span class="pill {{ 'ok' if r.status == 'succeeded' else ('warn' if r.status in ('partial', 'running') else 'err') }}">{{ r.status }}</span></td>
+        <td>{{ run_status(r) }}</td>
         <td class="nowrap muted">{{ r.started_at | local }}</td>
-        <td class="small">{% for s in r.steps %}<div>{{ s.get('action') }}: {{ s.get('status') }}{% if s.get('detail') or s.get('error') %} <span class="muted">({{ s.get('detail') or s.get('error') }})</span>{% endif %}</div>{% endfor %}</td></tr>
+        <td class="small">{{ run_steps(r) }}</td></tr>
     {% endfor %}
     </tbody>
   </table>
