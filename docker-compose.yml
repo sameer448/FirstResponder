@@ -6,6 +6,11 @@
 services:
   firstresponder:
     build: .
+    # Secrets: config/.env (written by setup) is read by FirstResponder itself. A .env
+    # next to this file is also passed in, if there is one (hosts set up before 0.11).
+    env_file:
+      - path: .env
+        required: false
     volumes:
       # Settings, workflows and .env live here (written by setup; the web UI saves settings here).
       - ./config:/config

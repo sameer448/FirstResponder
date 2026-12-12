@@ -115,7 +115,13 @@ pull request as any YAML the new version needs (section 9).
 ### 3.3 Prepare the FirstResponder host
 
 These steps assume the Docker Compose setup from the main README, in
-`/opt/firstresponder` (with `docker-compose.yml` and `.env`).
+`/opt/firstresponder` (with `docker-compose.yml`, and a `.env` next to it for
+the secrets). Because `config/` becomes a checkout of the config repository,
+keep the secrets in that `.env` next to `docker-compose.yml`, not in
+`config/.env`; compose passes it in. With Postgres, add
+`COMPOSE_FILE=docker-compose.yml:docker-compose.postgres.yml` to that `.env`
+so the deploy script's `docker compose` commands include the database (see
+the 0.11 upgrade notes in [CHANGELOG.md](../CHANGELOG.md)).
 
 1. **Make the config folder a checkout of the config repository.** Give the
    server a read-only deploy key for the config repository, then:
@@ -503,7 +509,9 @@ emergency, but it bypasses review, so under this model:
    merge. The deploy to staging validates again with the new version.
 3. Upgrade production the same way, then approve the production deploy.
    Database migrations run on their own at start-up; back up the database
-   first.
+   first. Read the version's upgrade notes in [CHANGELOG.md](../CHANGELOG.md).
+4. On each host, `docker compose exec firstresponder python -m firstresponder doctor`
+   confirms the settings, secrets, Slack tokens and database after the upgrade.
 
 ## 10. Troubleshooting
 

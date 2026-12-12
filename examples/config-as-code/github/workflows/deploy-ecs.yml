@@ -35,7 +35,7 @@ concurrency:
 
 env:
   FIRSTRESPONDER_REPO: your-org/FirstResponder
-  FIRSTRESPONDER_REF: v0.9.0   # keep in step with validate.yml
+  FIRSTRESPONDER_REF: v0.11.0   # keep in step with validate.yml
   CONTAINER_NAME: firstresponder
 
 jobs:

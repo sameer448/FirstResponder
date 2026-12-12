@@ -6,6 +6,9 @@
 #     python -m firstresponder user create admin --role admin --generate
 # setup --postgres writes the database password to config/postgres.env (read only by
 # the database) and DATABASE_URL to config/.env (read by FirstResponder).
+# To make every plain `docker compose ...` command (and ops/firstresponder-deploy.sh)
+# include this file, put this line in a .env next to docker-compose.yml:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.postgres.yml
 services:
   firstresponder:
     depends_on:
