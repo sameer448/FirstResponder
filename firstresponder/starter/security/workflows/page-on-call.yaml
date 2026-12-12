@@ -1,0 +1,34 @@
+# Page the on-call engineer through PagerDuty when a SEV1 is declared, and
+# resolve the page when the incident is resolved. Switched off until you set it up:
+#   1. In PagerDuty: a service with an "Events API v2" integration; copy its key.
+#   2. Add PAGERDUTY_ROUTING_KEY=<the key> to .env next to firstresponder.yaml.
+#   3. Set enabled: true on both workflows below, and restart (or save in the web UI).
+# Opsgenie works the same way with action: opsgenie.alert (see the README).
+# Practice incidents (/ir drill) never page.
+- id: page-on-call
+  name: Page on-call for SEV1
+  enabled: false
+  once_per_incident: true
+  triggers: [incident.declared, incident.severity_changed]
+  when:
+    rules:
+      - {field: incident.severity, is: sev1}
+  steps:
+    - action: pagerduty.event
+      routing_key_env: PAGERDUTY_ROUTING_KEY
+      summary: "{{ incident.identifier }}: {{ incident.name }}"
+      severity: critical
+    - action: slack.post_message
+      text: ":pager: Paged on-call through PagerDuty for {{ incident.identifier }}."
+
+- id: page-on-call-resolve
+  name: Resolve the page when the incident is resolved
+  enabled: false
+  triggers: [incident.resolved]
+  when:
+    rules:
+      - {field: incident.severity, is: sev1}
+  steps:
+    - action: pagerduty.event
+      routing_key_env: PAGERDUTY_ROUTING_KEY
+      event_action: resolve

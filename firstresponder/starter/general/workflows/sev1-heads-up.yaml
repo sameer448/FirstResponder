@@ -1,0 +1,15 @@
+# When an incident is SEV1 (declared as SEV1, or raised to it), post what is
+# expected in the channel. Runs once per incident.
+id: sev1-heads-up
+name: SEV1 heads-up
+once_per_incident: true
+triggers: [incident.declared, incident.severity_changed]
+when:
+  rules:
+    - {field: incident.severity, is: sev1}
+steps:
+  - action: slack.post_message
+    text: >-
+      :rotating_light: *{{ incident.identifier }} is SEV1.* {{ incident.lead | mention }} is leading.
+      Assign a Communications Lead and a Scribe (*Roles* on the pinned card), post an update at least
+      every 30 minutes, and keep customer-facing status current.

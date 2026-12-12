@@ -1,0 +1,30 @@
+# Postgres instead of SQLite, for production:
+#   mkdir config
+#   docker compose run --rm firstresponder python -m firstresponder setup --postgres
+#   docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d
+#   docker compose -f docker-compose.yml -f docker-compose.postgres.yml exec firstresponder \
+#     python -m firstresponder user create admin --role admin --generate
+# setup --postgres writes the database password to config/postgres.env (read only by
+# the database) and DATABASE_URL to config/.env (read by FirstResponder).
+services:
+  firstresponder:
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: postgres:17
+    env_file: ./config/postgres.env
+    environment:
+      POSTGRES_USER: firstresponder
+      POSTGRES_DB: firstresponder
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U firstresponder"]
+      interval: 5s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  pgdata:

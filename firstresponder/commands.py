@@ -3,6 +3,7 @@ Kept free of Slack Bolt so it can be tested with fakes; slack_app.py wires it up
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import re
 from datetime import datetime, timedelta
@@ -19,7 +20,7 @@ FORM_VIEW = "fr_form_view"
 
 IN_CHANNEL = {"update", "lead", "roles", "note", "timeline", "resolve", "run", "task", "tasks", "retro", "summary",
               "form", "runbook", "runbooks"}
-SUBCOMMANDS = IN_CHANNEL | {"new", "declare", "help"}
+SUBCOMMANDS = IN_CHANNEL | {"new", "declare", "drill", "help"}
 _MENTION = re.compile(r"<@([UW][A-Z0-9]+)(?:\|[^>]*)?>")
 
 
@@ -42,9 +43,10 @@ def handle_command(payload: dict, *, client, respond: Callable[[str], None], ser
     if sub == "help":
         respond(messages.help_text(cmd))
         return
-    if sub == "new":
+    if sub in ("new", "drill"):
         view = forms.build_declare(config, type_slug=forms.pick_type(config, rest),
-                                   next_update_default=now + timedelta(minutes=config.default_next_update_minutes))
+                                   next_update_default=now + timedelta(minutes=config.default_next_update_minutes),
+                                   drill=sub == "drill")
         client.views_open(trigger_id=payload["trigger_id"], view=view)
         return
 
@@ -150,7 +152,8 @@ def handle_form_change(view: dict, *, client, service: IncidentService, config: 
         new = forms.build_declare(config, type_slug=forms.selected(values, forms.B_TYPE),
                                   severity_slug=forms.selected(values, forms.B_SEVERITY),
                                   next_update_default=now + timedelta(minutes=config.default_next_update_minutes),
-                                  answers=fields.state_values(defs, "declare", values))
+                                  answers=fields.state_values(defs, "declare", values),
+                                  drill=view.get("private_metadata") == "drill")
     elif callback in (forms.UPDATE, forms.RESOLVE):
         inc = service.repo.get(int(view["private_metadata"]))
         if inc is None:
@@ -318,6 +321,8 @@ def handle_submission(callback_id: str, view: dict, user_id: str, *, service: In
                 ack(response_action="errors", errors=errors)
                 return
             ack()
+            if view.get("private_metadata") == "drill":
+                decl = dataclasses.replace(decl, drill=True)
             service.declare(decl, user_id)
         elif callback_id in (forms.UPDATE, forms.RESOLVE):
             inc = service.repo.get(int(view["private_metadata"]))

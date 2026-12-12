@@ -1,0 +1,12 @@
+# When a SEV1 or SEV2 is resolved, remind the lead about the retrospective.
+id: retro-reminder
+name: Retrospective reminder
+triggers: [incident.resolved]
+when:
+  rules:
+    - {field: incident.severity, is: [sev1, sev2]}
+steps:
+  - action: slack.post_message
+    text: >-
+      :memo: {{ incident.lead | mention }}, {{ incident.identifier }} is resolved. Run the retrospective
+      with `/ir retro` while it is fresh; follow-ups become tasks.

@@ -1,33 +1,20 @@
+# Quick start (SQLite, nothing to edit):
+#   mkdir config
+#   docker compose run --rm firstresponder python -m firstresponder setup
+#   docker compose up -d
+# Production with Postgres: see docker-compose.postgres.yml.
 services:
   firstresponder:
     build: .
-    env_file: .env
-    environment:
-      DATABASE_URL: postgresql+psycopg://firstresponder:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db/firstresponder
     volumes:
-      # firstresponder.yaml and workflows/ live here. Writable: the web UI saves settings here.
+      # Settings, workflows and .env live here (written by setup; the web UI saves settings here).
       - ./config:/config
+      # The SQLite database.
+      - data:/data
     ports:
-      # Web UI and API (set api.host: 0.0.0.0 in the config). Host-local only; put TLS in front to share it.
+      # The web UI. Host-local only; put a reverse proxy with TLS in front to share it.
       - "127.0.0.1:8080:8080"
-    depends_on:
-      db:
-        condition: service_healthy
-    restart: unless-stopped
-
-  db:
-    image: postgres:17
-    environment:
-      POSTGRES_USER: firstresponder
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
-      POSTGRES_DB: firstresponder
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U firstresponder"]
-      interval: 5s
-      retries: 10
     restart: unless-stopped
 
 volumes:
-  pgdata:
+  data:

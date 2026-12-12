@@ -1,0 +1,36 @@
+# Materiality: on a SEV1 security incident, ask the lead to record whether it
+# is material (with Legal); when the answer is "Yes", make sure Legal acts.
+- id: request-materiality
+  name: Ask for the materiality decision on SEV1s
+  once_per_incident: true
+  triggers: [incident.declared, incident.severity_changed]
+  when:
+    rules:
+      - {field: incident.type, is: [security, account-compromise, ransomware, data-breach]}
+      - {field: incident.severity, is: sev1}
+  steps:
+    - action: incident.request_form
+      form: materiality
+      assignee: lead
+      due_in_hours: 24
+      note: "Decide with Legal whether {{ incident.identifier }} is material. Disclosure deadlines can run from this decision."
+
+- id: material-escalation
+  name: Escalate a material incident to Legal
+  once_per_incident: true
+  triggers: [form.submitted]
+  when:
+    rules:
+      - {field: event.data.form, is: materiality}
+      - {field: incident.custom_fields.material, is: "Yes"}
+  steps:
+    - action: slack.post_message
+      text: >-
+        :scales: *{{ incident.identifier }} was assessed as material.* Rationale: {{ incident.custom_fields.materiality_rationale }}.
+        Legal: confirm the disclosure obligations and deadlines today.
+    - action: incident.add_task
+      title: "Legal: confirm disclosure obligations and deadlines for {{ incident.identifier }}"
+      assignee: role:legal
+      due_in_hours: 24
+    - action: incident.add_note
+      text: Assessed as material; Legal asked to confirm disclosure obligations.

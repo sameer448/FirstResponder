@@ -1,0 +1,168 @@
+# FirstResponder settings: the general starter, ready to use as it is.
+#
+# Edit this file, or change it in the web UI (Settings), which keeps these
+# comments. Secrets never go here: they live in .env next to this file.
+# Every option is explained in firstresponder.example.yaml and the README.
+#
+# First steps after setup:
+#   - in Slack: /ir drill  (a practice incident), then /ir  (a real one)
+#   - add the people to invite under incident_types (emails or Slack IDs)
+#   - add your own playbook links as bookmarks, and adapt the runbooks
+
+slash_command: /ir           # must match the Slack app
+identifier_prefix: INC       # incidents are INC-1, INC-2, ...
+
+channel:
+  prefix: inc
+  date_format: "%Y-%m-%d"
+  timezone: UTC              # setup sets your time zone
+  private: true
+  set_topic: true
+
+# Optional: a channel (by ID, C0...) told that an incident exists: identifier,
+# type and severity only, never the name or summary.
+announce_channel:
+
+severities:
+  - {slug: sev1, name: SEV1 - Critical, emoji: ":red_circle:"}
+  - {slug: sev2, name: SEV2 - Major, emoji: ":large_orange_circle:"}
+  - {slug: sev3, name: SEV3 - Minor, emoji: ":large_yellow_circle:"}
+
+statuses:                    # "resolved" is added by /ir resolve
+  - Investigating
+  - Identified
+  - Monitoring
+
+# Besides the built-in Incident Lead.
+roles:
+  - {slug: comms, name: Communications Lead}
+  - {slug: tech, name: Technical Lead}
+  - {slug: scribe, name: Scribe}
+
+default_incident_type: outage
+default_next_update_minutes: 60
+reminder_minutes_before: 10
+pin_kickoff_message: true
+update_overdue_minutes: 10
+
+zoom:
+  enabled: false             # see the README to add a Zoom bridge to every incident
+  topic: "Incident bridge {identifier}"
+  user: me
+
+# Links bookmarked in every incident channel, e.g. your incident response plan.
+default_bookmarks: []
+
+custom_fields:
+  - slug: customer_impact
+    name: Customers affected
+    type: checkbox
+  - slug: affected_services
+    name: Affected services
+    type: text
+  - slug: root_cause
+    name: Root cause
+    type: textarea
+    forms: [resolve]
+  - slug: handover_notes
+    name: What the next lead needs to know
+    type: textarea
+    forms: [update]
+
+# Checklists attached to incidents; their steps become follow-up tasks.
+runbooks:
+  - id: major-incident
+    title: Major incident coordination
+    when: {severities: [sev1]}
+    auto_attach: true
+    steps:
+      - {title: Confirm who leads and who handles communications, assignee: lead, due_in_minutes: 15}
+      - {title: Tell leadership what is happening and when the next update is, assignee: "role:comms", due_in_minutes: 30}
+      - {title: Keep a log of decisions and who made them, assignee: "role:scribe"}
+      - {title: Agree an update cadence with stakeholders, assignee: "role:comms", due_in_minutes: 60}
+  - id: outage-first-hour
+    title: "Outage: first hour"
+    when: {incident_types: [outage]}
+    auto_attach: true
+    sections:
+      - title: Understand
+        steps:
+          - {title: "Confirm the impact: who and what is affected, since when", assignee: lead, due_in_minutes: 15}
+          - {title: "Check recent changes (deploys, config, infrastructure)", assignee: "role:tech", due_in_minutes: 20}
+      - title: Mitigate
+        steps:
+          - {title: "Stop the bleeding: roll back, fail over or scale before root-causing", assignee: "role:tech"}
+          - Post a status update for customers if they are affected
+      - title: Close out
+        steps:
+          - Confirm recovery with monitoring and with the people who reported it
+          - Record the root cause when you resolve
+  - id: security-first-hour
+    title: "Security: first hour"
+    when: {incident_types: [security]}
+    auto_attach: true
+    sections:
+      - title: Contain
+        steps:
+          - {title: Find out what is affected and whether it is still happening, assignee: lead, due_in_minutes: 30}
+          - {title: Contain it without destroying evidence (isolate rather than wipe), assignee: "role:tech", due_in_minutes: 60}
+      - title: Preserve and assess
+        steps:
+          - Keep logs and copies of anything you change
+          - Decide whether customer or personal data is involved
+      - title: Escalate
+        steps:
+          - Bring in Legal and leadership if data, customers or regulators may be involved
+
+forms:
+  - id: handover
+    title: Lead handover
+    fields: [handover_notes]
+    required: [handover_notes]
+    available: open
+
+workflows_dir: workflows
+
+# The web UI shares this address with the API. Keep 127.0.0.1 unless a reverse
+# proxy with TLS sits in front (setup sets 0.0.0.0 inside Docker).
+api:
+  enabled: false             # turn on for the REST API and alerts from monitoring tools
+  host: 127.0.0.1
+  port: 8080
+
+web:
+  enabled: true
+  public_url:                # e.g. https://firstresponder.example.com: adds links from Slack, needed for SSO
+  session_hours: 12
+
+audit:
+  log_views: true
+
+retrospectives:
+  ask_on_resolve: true
+  required_for: [sev1]
+  collect_hours: 48
+  remind_after_hours: 24
+
+ai:
+  provider: none             # see the README for optional AI catch-ups and summaries
+
+alert_sources: []
+webhooks: []
+
+# Who is invited to each kind of incident: emails or Slack user IDs (setup can
+# fill these in). invite_groups (Slack user groups) needs a paid Slack plan.
+incident_types:
+  outage:
+    name: Service outage
+    invite_users: []
+  security:
+    name: Security
+    invite_users: []
+  data:
+    name: Data or privacy
+    channel_slug: data
+    invite_users: []
+  other:
+    name: Other
+    invite_users: []

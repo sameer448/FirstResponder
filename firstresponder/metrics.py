@@ -55,7 +55,8 @@ def compute(data: Inputs, *, now: datetime, days: int, config, type_slug: str = 
     prev_start = start - timedelta(days=days)
 
     def keep(i) -> bool:
-        return (not type_slug or i.type_slug == type_slug) and (not severity or i.severity_slug == severity)
+        return (not getattr(i, "is_drill", False) and (not type_slug or i.type_slug == type_slug)
+                and (not severity or i.severity_slug == severity))
 
     scoped = [i for i in data.incidents if keep(i)]
     period = [i for i in scoped if start <= i.created_at <= now]
@@ -167,7 +168,7 @@ def incident_rows(data: Inputs, *, now: datetime, days: int, config, type_slug: 
     for t in data.tasks:
         tasks.setdefault(t.incident_id, []).append(t)
     for i in sorted(data.incidents, key=lambda i: (i.created_at, i.id)):
-        if not start <= i.created_at <= now:
+        if not start <= i.created_at <= now or getattr(i, "is_drill", False):
             continue
         if (type_slug and i.type_slug != type_slug) or (severity and i.severity_slug != severity):
             continue

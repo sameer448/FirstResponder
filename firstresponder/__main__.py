@@ -1,5 +1,7 @@
 """FirstResponder command line.
 
+    python -m firstresponder setup [--pack general|security]   guided first run (Slack app, tokens, starter settings)
+    python -m firstresponder doctor                check the settings, Slack, the database and the web UI
     python -m firstresponder                       run (Slack bot, webhooks, and the API if enabled)
     python -m firstresponder migrate               bring the database schema up to date
     python -m firstresponder apikey create NAME [--write] [--private]
@@ -15,8 +17,8 @@
     python -m firstresponder user disable NAME | enable NAME
 
 Slack uses Socket Mode: FirstResponder connects out to Slack, so it needs no
-public URL. Reads KEY=VALUE lines from .env in the current folder; variables
-already set in the environment win."""
+public URL. Reads KEY=VALUE lines from .env in the current folder and from .env
+next to the settings file; variables already set in the environment win."""
 
 from __future__ import annotations
 
@@ -45,14 +47,17 @@ def load_dotenv(path: Path) -> None:
 def _require(name: str) -> str:
     value = os.environ.get(name)
     if not value:
-        sys.exit(f"Missing {name}. Set it in .env (see .env.example).")
+        hint = ("Run `python -m firstresponder setup` to connect Slack."
+                if name.startswith("SLACK_") else "Set it in .env next to the settings file.")
+        sys.exit(f"Missing {name}. {hint}")
     return value
 
 
 def _repo():
     from .db import Repository
+    from .onboarding import default_database_url
 
-    return Repository(os.environ.get("DATABASE_URL", "sqlite:///firstresponder.db"))
+    return Repository(os.environ.get("DATABASE_URL") or default_database_url())
 
 
 def _config_path() -> Path:
@@ -162,26 +167,7 @@ def cmd_workflows(args) -> None:
     print(json.dumps(result, indent=2, default=str))
 
 
-def required_secrets(config, workflows) -> dict[str, str]:
-    """Environment variables the settings and workflows refer to: name -> where."""
-    out: dict[str, str] = {}
-    for hook in config.webhooks:
-        out.setdefault(hook.secret_env, f"webhook {hook.name}")
-    if config.web.enabled and config.web.sso:
-        out.setdefault(config.web.sso.client_secret_env, "web.sso")
-    if config.zoom.enabled:
-        for name in ("ZOOM_ACCOUNT_ID", "ZOOM_CLIENT_ID", "ZOOM_CLIENT_SECRET"):
-            out.setdefault(name, "zoom")
-    for wf in workflows:
-        if not wf.enabled:
-            continue
-        for step in wf.steps:
-            for key in ("routing_key_env", "email_env", "token_env", "api_key_env"):
-                if step.params.get(key):
-                    out.setdefault(str(step.params[key]), f"workflow {wf.id}")
-            for name in (step.params.get("headers_from_env") or {}).values():
-                out.setdefault(str(name), f"workflow {wf.id}")
-    return out
+from .onboarding import required_secrets  # noqa: E402  (kept importable from here)
 
 
 def cmd_apikey(args) -> None:
@@ -269,6 +255,12 @@ def cmd_run(_args) -> None:
     from .zoom import ZoomClient
 
     log = logging.getLogger("firstresponder")
+    _require("SLACK_BOT_TOKEN"), _require("SLACK_APP_TOKEN")
+    if not _config_path().exists():  # tokens but no settings (e.g. set in the environment): start from the starter
+        from .onboarding import install_starter, in_docker
+
+        for line in install_starter("general", _config_path(), docker=in_docker()):
+            log.info("No settings yet: %s. `python -m firstresponder setup` offers the security starter too.", line)
     config, repo = _config(), _repo()
     workflow_dir, workflows = _workflows(config)
     targets = {w.name: (w.url, _require(w.secret_env)) for w in config.webhooks}
@@ -360,8 +352,33 @@ def cmd_run(_args) -> None:
         handler.close()
 
 
+def cmd_setup(args) -> None:
+    import getpass
+
+    from slack_sdk import WebClient
+
+    from .onboarding import SetupOptions, run_setup
+
+    opts = SetupOptions(config_path=_config_path(), pack=args.pack, bot_token=args.bot_token,
+                        app_token=args.app_token, email=args.email, timezone=args.timezone,
+                        invite=[e for e in (args.invite or "").split(",") if e.strip()] if args.invite is not None else None,
+                        postgres=args.postgres, force=args.force, interactive=not args.yes)
+    code = run_setup(opts, ask=input, ask_secret=getpass.getpass, out=print,
+                     client_factory=lambda token: WebClient(token=token))
+    sys.exit(code)
+
+
+def cmd_doctor(_args) -> None:
+    from slack_sdk import WebClient
+
+    from .onboarding import run_doctor
+
+    sys.exit(run_doctor(_config_path(), client_factory=lambda token: WebClient(token=token), out=print))
+
+
 def main(argv: list[str] | None = None) -> None:
     load_dotenv(Path(".env"))
+    load_dotenv(_config_path().resolve().parent / ".env")
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("alembic").setLevel(logging.WARNING)
@@ -369,6 +386,17 @@ def main(argv: list[str] | None = None) -> None:
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("run", help="run FirstResponder (the default)")
     sub.add_parser("migrate", help="bring the database schema up to date")
+    st = sub.add_parser("setup", help="guided first run: Slack app, tokens, starter settings, first admin")
+    st.add_argument("--pack", choices=("general", "security"), help="starter settings (asked if left out)")
+    st.add_argument("--bot-token", help="Slack bot token xoxb-... (default: SLACK_BOT_TOKEN, or asked)")
+    st.add_argument("--app-token", help="Slack app-level token xapp-... (default: SLACK_APP_TOKEN, or asked)")
+    st.add_argument("--email", help="your Slack email: welcome message and web UI account")
+    st.add_argument("--timezone", help="IANA time zone for channel names, e.g. Europe/Berlin")
+    st.add_argument("--invite", help="emails invited to every incident, separated by commas")
+    st.add_argument("--postgres", action="store_true", help="use the Postgres container (docker-compose.postgres.yml)")
+    st.add_argument("--force", action="store_true", help="replace an existing settings file with the starter")
+    st.add_argument("--yes", action="store_true", help="ask nothing; use the options given and the defaults")
+    sub.add_parser("doctor", help="check the settings, Slack, the database and the web UI")
     key = sub.add_parser("apikey", help="manage REST API keys")
     key_sub = key.add_subparsers(dest="action", required=True)
     create = key_sub.add_parser("create")
@@ -408,7 +436,11 @@ def main(argv: list[str] | None = None) -> None:
         usr_sub.add_parser(verb).add_argument("name")
     args = parser.parse_args(argv)
 
-    if args.command == "user":
+    if args.command == "setup":
+        cmd_setup(args)
+    elif args.command == "doctor":
+        cmd_doctor(args)
+    elif args.command == "user":
         cmd_user(args)
     elif args.command == "apikey":
         cmd_apikey(args)
