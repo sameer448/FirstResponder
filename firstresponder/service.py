@@ -15,7 +15,7 @@ from typing import Callable
 
 from . import events, fields, messages
 from .config import RESOLVED, Config, IncidentType, Link
-from .db import Incident, Repository
+from .db import Incident, Repository, Task
 from .forms import Declaration, Update
 from .naming import channel_name, numbered
 
@@ -24,6 +24,16 @@ log = logging.getLogger(__name__)
 SCHEDULE_LIMIT = timedelta(days=120)  # chat.scheduleMessage refuses anything later
 INVITE_BATCH = 1000
 _USER_GROUP_ID = re.compile(r"^S[A-Z0-9]{6,}$")
+
+
+def _iso(value: datetime | None) -> str | None:
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z") if value else None
+
+
+def task_dict(task: Task) -> dict:
+    return {"id": task.id, "incident_id": task.incident_id, "title": task.title, "assignee": task.assignee,
+            "due_at": _iso(task.due_at), "done": task.is_done, "done_by": task.done_by,
+            "done_at": _iso(task.done_at), "created_by": task.created_by, "created_at": _iso(task.created_at)}
 
 
 class IncidentError(Exception):
@@ -101,12 +111,16 @@ class IncidentService:
         if zoom_url:
             inc = self.repo.update(inc.id, zoom_url=zoom_url)
         self._add_bookmarks(channel, itype, zoom_url, notes)
+        self._set_purpose(inc, notes)
+        self._set_topic(inc, notes)
         self._post_kickoff(inc, itype, notes)
         inc = self._schedule_reminder(inc, notes)
-        self._announce(messages.announce_text(ident, itype.name, self._severity_name(inc), inc.lead_id), notes)
+        self._announce(*messages.announce_message(ident, itype.name, self._severity_name(inc),
+                                                  self.config.severity_emoji(inc.severity_slug), inc.lead_id),
+                       notes=notes)
         if notes:
             self._post(channel, messages.setup_notes(ident, notes))
-        self._dm(user_id, f"{ident} is declared. Your incident channel is <#{channel}>.")
+        self._dm(user_id, messages.declared_dm(ident, channel))
         inc = self.repo.get(inc.id)
         self._publish(events.DECLARED, inc, actor)
         return inc
@@ -205,17 +219,54 @@ class IncidentService:
             next_update=inc.next_update_at, zoom_url=inc.zoom_url, command=self.config.slash_command,
             roles=[(r.name, assigned.get(r.slug)) for r in self.config.roles],
             resolved_after=messages.duration(inc.resolved_at - inc.created_at) if inc.resolved_at else None,
-            details=self._details(inc),
+            details=self._details(inc), severity_emoji=self.config.severity_emoji(inc.severity_slug),
+            status_emoji=self.config.status_emoji(inc.status_slug), created_at=inc.created_at,
+            tasks=self.repo.task_counts(inc.id), update_count=inc.update_count or 0, web_url=self.web_url(inc),
         )
 
-    def _details(self, inc: Incident) -> list[tuple[str, str]]:
+    def web_url(self, inc: Incident) -> str | None:
+        web = self.config.web
+        return f"{web.public_url}/incidents/{inc.id}" if web.enabled and web.public_url else None
+
+    def _set_purpose(self, inc: Incident, notes: list[str]) -> None:
+        if not self.config.set_channel_topic:
+            return
+        try:
+            self.slack.conversations_setPurpose(channel=inc.channel_id,
+                                                purpose=messages.clip(f"{self.identifier(inc)}: {inc.name}", 250))
+        except Exception as exc:
+            notes.append(f"Could not set the channel description ({slack_error(exc)})")
+
+    def _set_topic(self, inc: Incident, notes: list[str] | None = None) -> None:
+        """The channel topic shows severity and status at a glance. Only set when
+        they change, because Slack posts a line in the channel every time."""
+        if not (self.config.set_channel_topic and inc.channel_id):
+            return
+        topic = messages.channel_topic(
+            identifier=self.identifier(inc), severity_name=self._severity_name(inc),
+            status_name=self._status_name(inc), severity_emoji=self.config.severity_emoji(inc.severity_slug),
+            status_emoji=self.config.status_emoji(inc.status_slug))
+        try:
+            self.slack.conversations_setTopic(channel=inc.channel_id, topic=topic)
+        except Exception as exc:
+            if notes is not None:
+                notes.append(f"Could not set the channel topic ({slack_error(exc)})")
+            else:
+                log.warning("%s: could not set the channel topic: %s", self.identifier(inc), slack_error(exc))
+
+    @staticmethod
+    def _display(f, value) -> str:
+        return fields.display(f, value, escape=messages.escape, mention=messages.mention,
+                              slack_date=messages.slack_date)
+
+    def _details(self, inc: Incident, only: set[str] | None = None) -> list[tuple[str, str]]:
         values = inc.custom_fields or {}
         active = fields.active_fields(self.config.custom_fields, inc.type_slug, inc.severity_slug, values)
         return [
-            (f.name, fields.display(f, values[f.slug], escape=messages.escape, mention=messages.mention,
-                                    slack_date=messages.slack_date))
+            (f.name, self._display(f, values[f.slug]))
             for f in active
             if f.show_on_pinned_message and values.get(f.slug) not in (None, "", [])
+            and (only is None or f.slug in only)
         ]
 
     def _apply_fields(self, before: Incident, changes: dict) -> tuple[dict, list[tuple]]:
@@ -278,22 +329,29 @@ class IncidentService:
     def post_update(self, incident_id: int, upd: Update, actor: str) -> Incident:
         now = self.clock()
         before = self._open(incident_id)
-        changes = []
+        shown = []  # (label, before, after) for the Slack message
         if upd.status_slug != before.status_slug:
-            changes.append(f"Status: {self._status_name(before)} → {self._name(self.config.status, upd.status_slug)}")
+            shown.append(("Status", self._status_name(before), self._name(self.config.status, upd.status_slug)))
         if upd.severity_slug != before.severity_slug:
-            changes.append(f"Severity: {self._severity_name(before)} → {self._name(self.config.severity, upd.severity_slug)}")
+            shown.append(("Severity", self._severity_name(before),
+                          self._name(self.config.severity, upd.severity_slug)))
         merged, field_diffs = self._apply_fields(before, upd.custom_fields)
+        changes = [f"{label}: {old} → {new}" for label, old, new in shown]
         changes += [f"{f.name}: {fields.plain(old)} → {fields.plain(new)}" for f, old, new in field_diffs]
+        shown = [(label, messages.escape(old), messages.escape(new)) for label, old, new in shown]
+        shown += [(f.name, self._display(f, old), self._display(f, new)) for f, old, new in field_diffs]
         inc = self.repo.update(
             incident_id, status_slug=upd.status_slug, severity_slug=upd.severity_slug,
             current_status=upd.current_status, next_steps=upd.next_steps, next_update_at=upd.next_update,
             update_count=before.update_count + 1, custom_fields=merged,
         )
         text, blocks = messages.update_message(
-            identifier=self.identifier(inc), number=inc.update_count, actor=actor, changes=changes,
+            identifier=self.identifier(inc), number=inc.update_count, actor=actor,
+            changes=shown,
             status_name=self._status_name(inc), severity_name=self._severity_name(inc),
             current_status=inc.current_status, next_steps=inc.next_steps, next_update=inc.next_update_at,
+            severity_emoji=self.config.severity_emoji(inc.severity_slug),
+            status_emoji=self.config.status_emoji(inc.status_slug),
         )
         self.slack.chat_postMessage(channel=inc.channel_id, text=text, blocks=blocks)
         notes: list[str] = []
@@ -303,6 +361,8 @@ class IncidentService:
         summary = "; ".join(changes) or "No status or severity change"
         self.repo.add_event(incident_id, "update", actor, f"Update #{inc.update_count}. {summary}", now)
         self._refresh_kickoff(inc)
+        if upd.status_slug != before.status_slug or upd.severity_slug != before.severity_slug:
+            self._set_topic(inc)
         changed = {}
         if before.status_slug != inc.status_slug:
             changed["status"] = {"from": before.status_slug, "to": inc.status_slug}
@@ -415,15 +475,81 @@ class IncidentService:
                                reminder_id=None, custom_fields=merged)
         self._publish_field_changes(inc, actor, field_diffs)
         took = now - inc.created_at
-        text, blocks = messages.resolve_message(identifier=self.identifier(inc), actor=actor, took=took,
-                                                resolution=resolution)
+        on_resolve = {f.slug for f in self.config.custom_fields if "resolve" in f.forms}
+        text, blocks = messages.resolve_message(
+            identifier=self.identifier(inc), name=inc.name, actor=actor, took=took, resolution=resolution,
+            update_count=inc.update_count or 0, tasks=self.repo.task_counts(inc.id),
+            severity_name=self._severity_name(inc), web_url=self.web_url(inc),
+            details=self._details(inc, only=on_resolve))
         self.slack.chat_postMessage(channel=inc.channel_id, text=text, blocks=blocks)
         self.repo.add_event(incident_id, "resolved", actor, f"Resolved: {resolution}" if resolution else "Resolved", now)
         self._refresh_kickoff(inc)
+        self._set_topic(inc)
         self._publish(events.RESOLVED, inc, actor, {"resolution": resolution,
                                                     "duration_seconds": int(took.total_seconds())})
-        self._announce(messages.announce_resolved_text(self.identifier(inc), took), [])
+        self._announce(messages.announce_resolved_text(self.identifier(inc), took))
         return inc
+
+    # ---- tasks ------------------------------------------------------------------
+
+    def add_task(self, incident_id: int, title: str, actor: str, *, assignee: str | None = None,
+                 due_at: datetime | None = None) -> Task:
+        """Tasks can be added after an incident is resolved: follow-ups outlive the incident."""
+        title = " ".join((title or "").split())
+        if not title:
+            raise IncidentError("A task needs a title.")
+        if len(title) > 300:
+            raise IncidentError("Task titles can be at most 300 characters.")
+        if assignee and assignee == self.bot_user_id:
+            raise IncidentError("The bot cannot be assigned a task.")
+        inc = self.repo.get(incident_id)
+        if inc is None:
+            raise IncidentError("That incident no longer exists.")
+        now = self.clock()
+        if due_at is not None:  # stored as UTC (SQLite keeps no offset)
+            due_at = due_at.astimezone(timezone.utc)
+        task = self.repo.add_task(incident_id=incident_id, title=title, assignee=assignee, due_at=due_at,
+                                  created_by=actor, at=now)
+        text = f"Task added: {title}" + (f" (assigned to {messages.mention(assignee)})" if assignee else "")
+        self.repo.add_event(incident_id, "task", actor, text, now)
+        if inc.channel_id:
+            if assignee and inc.is_open:
+                for problem in self._add_members(inc.channel_id, [assignee]):
+                    self._post(inc.channel_id, f":warning: {problem}")
+            self._post(inc.channel_id, *messages.task_created_message(self.identifier(inc), task, actor))
+        self._refresh_kickoff(inc)
+        self._publish(events.TASK_CREATED, inc, actor, {"task": task_dict(task)})
+        return task
+
+    def set_task_done(self, task_id: int, done: bool, actor: str) -> Task:
+        task = self.repo.task(task_id)
+        if task is None:
+            raise IncidentError("That task no longer exists.")
+        if task.is_done == done:
+            return task
+        now = self.clock()
+        task = self.repo.update_task(task_id, done_at=now if done else None, done_by=actor if done else None)
+        inc = self.repo.get(task.incident_id)
+        verb = "Task done" if done else "Task reopened"
+        self.repo.add_event(task.incident_id, "task_done" if done else "task", actor, f"{verb}: {task.title}", now)
+        if inc.channel_id and done:
+            self._post(inc.channel_id, messages.task_done_message(task, actor))
+        self._refresh_kickoff(inc)
+        self._publish(events.TASK_COMPLETED if done else events.TASK_REOPENED, inc, actor, {"task": task_dict(task)})
+        return task
+
+    def set_tasks_done(self, incident_id: int, done_ids: set[int], shown_ids: set[int], actor: str) -> int:
+        """From the tasks form: among the tasks the form showed, exactly done_ids are done."""
+        changed = 0
+        for task in self.repo.tasks(incident_id):
+            if task.id in shown_ids and task.is_done != (task.id in done_ids):
+                self.set_task_done(task.id, task.id in done_ids, actor)
+                changed += 1
+        return changed
+
+    def tasks_text(self, incident_id: int) -> str:
+        inc = self.repo.get(incident_id)
+        return messages.tasks_text(self.identifier(inc), self.repo.tasks(incident_id))
 
     def timeline(self, incident_id: int) -> str:
         inc = self.repo.get(incident_id)
@@ -443,10 +569,12 @@ class IncidentService:
             elif post_at > now + SCHEDULE_LIMIT:
                 notes.append("The next update is more than 120 days away, so no reminder was scheduled.")
             else:
+                text, blocks = messages.reminder_message(
+                    self.identifier(inc), inc.lead_id, self.config.slash_command, inc.id,
+                    self.config.reminder_minutes_before)
                 try:
                     reminder_id = self.slack.chat_scheduleMessage(
-                        channel=inc.channel_id, post_at=int(post_at.timestamp()),
-                        text=messages.reminder_text(self.identifier(inc), inc.lead_id, self.config.slash_command),
+                        channel=inc.channel_id, post_at=int(post_at.timestamp()), text=text, blocks=blocks,
                     )["scheduled_message_id"]
                 except Exception as exc:
                     notes.append(f"Could not schedule the update reminder ({slack_error(exc)})")
@@ -473,21 +601,26 @@ class IncidentService:
     def _severity_name(self, inc: Incident) -> str:
         return self._name(self.config.severity, inc.severity_slug)
 
-    def _post(self, channel: str | None, text: str) -> None:
+    def _post(self, channel: str | None, text: str, blocks: list | None = None) -> None:
         if not channel:
             return
         try:
-            self.slack.chat_postMessage(channel=channel, text=text)
+            kwargs = {"blocks": blocks} if blocks else {}
+            self.slack.chat_postMessage(channel=channel, text=text, **kwargs)
         except Exception as exc:
             log.warning("Could not post to %s: %s", channel, slack_error(exc))
 
     def _dm(self, user_id: str, text: str) -> None:
         self._post(user_id, text)
 
-    def _announce(self, text: str, notes: list[str]) -> None:
+    def _announce(self, text: str, blocks: list | None = None, *, notes: list[str] | None = None) -> None:
         if not self.config.announce_channel:
             return
         try:
-            self.slack.chat_postMessage(channel=self.config.announce_channel, text=text)
+            kwargs = {"blocks": blocks} if blocks else {}
+            self.slack.chat_postMessage(channel=self.config.announce_channel, text=text, **kwargs)
         except Exception as exc:
-            notes.append(f"Could not announce in the announcement channel ({slack_error(exc)})")
+            if notes is not None:
+                notes.append(f"Could not announce in the announcement channel ({slack_error(exc)})")
+            else:
+                log.warning("Could not announce in the announcement channel: %s", slack_error(exc))

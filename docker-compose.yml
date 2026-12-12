@@ -5,8 +5,11 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://firstresponder:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db/firstresponder
     volumes:
-      - ./firstresponder.yaml:/config/firstresponder.yaml:ro
-      - ./workflows:/config/workflows:ro
+      # firstresponder.yaml and workflows/ live here. Writable: the web UI saves settings here.
+      - ./config:/config
+    ports:
+      # Web UI and API (set api.host: 0.0.0.0 in the config). Host-local only; put TLS in front to share it.
+      - "127.0.0.1:8080:8080"
     depends_on:
       db:
         condition: service_healthy

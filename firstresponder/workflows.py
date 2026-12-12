@@ -295,6 +295,20 @@ def _assign_role(engine, ctx, params, incident_id):
     return f"{role} -> {user}"
 
 
+def _add_task(engine, ctx, params, incident_id):
+    from datetime import timedelta
+
+    assignee = render(PLAIN_TEMPLATES, params.get("assignee") or "", ctx) or None
+    if assignee and not _SLACK_USER.match(str(assignee)):
+        raise StepError(f"{assignee!r} is not a Slack user ID")
+    due = None
+    if params.get("due_in_hours") is not None:
+        due = engine.service.clock() + timedelta(hours=params["due_in_hours"])
+    task = engine.service.add_task(incident_id, render(PLAIN_TEMPLATES, params["title"], ctx), engine.actor,
+                                   assignee=assignee, due_at=due)
+    return f"task {task.id}"
+
+
 def _http(engine, ctx, params, incident_id):
     url = render(PLAIN_TEMPLATES, params["url"], ctx)
     if not (str(url).startswith("https://") or _LOCAL_HTTP.match(str(url))):
@@ -325,6 +339,7 @@ ACTIONS: dict[str, Action] = {
     "incident.add_note": Action(("text",), (), _add_note),
     "incident.set_field": Action(("field", "value"), (), _set_field),
     "incident.assign_role": Action(("role", "user"), (), _assign_role),
+    "incident.add_task": Action(("title",), ("assignee", "due_in_hours"), _add_task),
     "http.request": Action(("url",), ("method", "headers", "headers_from_env", "json", "body", "timeout"), _http),
 }
 
@@ -382,6 +397,10 @@ def _validate_step(raw, where: str, config: Config) -> Step:
     for key in ("users", "groups"):
         if key in raw and not isinstance(raw[key], list):
             raise WorkflowError(f"{where}.{key} must be a list")
+    if action == "incident.add_task" and "due_in_hours" in raw:
+        hours = raw["due_in_hours"]
+        if isinstance(hours, bool) or not isinstance(hours, (int, float)) or not 0 < hours <= 24 * 365:
+            raise WorkflowError(f"{where}.due_in_hours must be a number of hours greater than 0")
     if action == "incident.set_field" and config.custom_field(raw["field"]) is None:
         raise WorkflowError(f"{where}: there is no custom field {raw['field']!r}")
     if action == "incident.assign_role" and raw["role"] != "lead" and raw["role"] not in {r.slug for r in config.roles}:

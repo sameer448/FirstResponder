@@ -8,16 +8,18 @@ channel:
   date_format: "%Y-%m-%d"   # -> ir-2026-12-02-security-phishing-of-finance-team
   timezone: America/Chicago # used for the date in the channel name
   private: true
+  set_topic: true           # keep the channel topic (severity · status) and description current
 
 # Optional: a wider channel (by ID, e.g. C0123456789) told that an incident
 # exists. It gets the identifier, type and severity only, never the name or summary.
 announce_channel:
 
+# emoji is optional; without it severities get red, orange, yellow, blue, white by position.
 severities:
-  - {slug: sev1, name: SEV1 - Critical}
-  - {slug: sev2, name: SEV2 - High}
-  - {slug: sev3, name: SEV3 - Medium}
-  - {slug: sev4, name: SEV4 - Low}
+  - {slug: sev1, name: SEV1 - Critical, emoji: ":red_circle:"}
+  - {slug: sev2, name: SEV2 - High, emoji: ":large_orange_circle:"}
+  - {slug: sev3, name: SEV3 - Medium, emoji: ":large_yellow_circle:"}
+  - {slug: sev4, name: SEV4 - Low, emoji: ":large_blue_circle:"}
 
 statuses:                    # "resolved" is added by /ir resolve
   - Investigating
@@ -94,11 +96,19 @@ custom_fields:
 # and examples/workflows/).
 workflows_dir: workflows
 
-# REST API (see README). Keep host 127.0.0.1 unless a reverse proxy with TLS sits in front.
+# REST API and web UI share this address (see README). Keep host 127.0.0.1
+# unless a reverse proxy with TLS sits in front (in Docker: 0.0.0.0).
 api:
   enabled: false
   host: 127.0.0.1
   port: 8080
+
+# Web UI: dashboard, incidents, tasks, retrospectives and a settings editor.
+# Create an account first: python -m firstresponder user create admin --role admin
+web:
+  enabled: false
+  public_url:               # e.g. https://firstresponder.example.com (adds links from Slack)
+  session_hours: 12
 
 # Outbound webhooks: every incident event is POSTed, signed with HMAC-SHA256.
 # The secret is read from the environment variable named in secret_env.

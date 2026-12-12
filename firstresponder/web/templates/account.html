@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% from "macros.html" import csrf_field with context %}
+{% block title %}Account{% endblock %}
+{% block body %}
+<div class="head"><div><h1>Your account</h1><div class="muted">{{ user.username }} · {{ user.role }}</div></div></div>
+<form class="card" method="post" action="/account/password">
+  <h2>Change password</h2>
+  {{ csrf_field() }}
+  <div class="field"><label for="cur">Current password</label><input id="cur" type="password" name="current" autocomplete="current-password" required></div>
+  <div class="field"><label for="new">New password</label><input id="new" type="password" name="new" autocomplete="new-password" minlength="12" required>
+    <div class="help">At least 12 characters. You will be signed out everywhere.</div></div>
+  <button class="btn primary">Change password</button>
+</form>
+{% endblock %}

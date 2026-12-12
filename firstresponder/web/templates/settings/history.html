@@ -1,0 +1,18 @@
+{% extends "settings/_layout.html" %}
+{% block settings %}
+<div class="card flush">
+  <h2 class="pad">History</h2>
+  <p class="muted pad">Every change made from the web UI. Open one to see it in full or restore it.</p>
+  {% if revisions %}
+  <table>
+    <thead><tr><th>When</th><th>Who</th><th>What</th><th>Change</th><th></th></tr></thead>
+    <tbody>
+    {% for r in revisions %}
+    <tr><td class="nowrap small">{{ r.at | local }}</td><td class="small">{{ r.actor }}</td><td class="small"><code>{{ r.target }}</code></td>
+      <td>{{ r.summary }}</td><td class="right"><a class="btn small" href="/settings/history/{{ r.id }}">View</a></td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<div class="empty">No changes from the web UI yet.</div>{% endif %}
+</div>
+{% endblock %}

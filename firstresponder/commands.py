@@ -14,7 +14,7 @@ from .service import IncidentError, IncidentService
 
 log = logging.getLogger(__name__)
 
-IN_CHANNEL = {"update", "lead", "roles", "note", "timeline", "resolve", "run"}
+IN_CHANNEL = {"update", "lead", "roles", "note", "timeline", "resolve", "run", "task", "tasks"}
 SUBCOMMANDS = IN_CHANNEL | {"new", "declare", "help"}
 _MENTION = re.compile(r"<@([UW][A-Z0-9]+)(?:\|[^>]*)?>")
 
@@ -59,6 +59,15 @@ def handle_command(payload: dict, *, client, respond: Callable[[str], None], ser
             respond("Added to the timeline.")
         elif sub == "run":
             respond(_run_workflow(engine, inc, rest, user, cmd))
+        elif sub == "tasks":
+            client.views_open(trigger_id=payload["trigger_id"], view=_form_for("tasks", inc, service, config, now))
+        elif sub == "task":
+            match = _MENTION.search(rest)
+            title = _MENTION.sub("", rest).strip()
+            if not title:
+                respond(f"Add the task text: `{cmd} task Rotate the leaked key @alex` (the mention is optional)")
+                return
+            service.add_task(inc.id, title, user, assignee=match.group(1) if match else None)
         elif not inc.is_open:
             respond(f"{service.identifier(inc)} is already resolved.")
         elif sub in ("update", "resolve", "roles"):
@@ -92,6 +101,8 @@ def _form_for(kind: str, inc, service: IncidentService, config: Config, now: dat
         return forms.build_roles(config, inc, service.roles(inc.id))
     if kind == "note":
         return forms.build_note(inc)
+    if kind == "tasks":
+        return forms.build_tasks(inc, service.repo.tasks(inc.id), service.identifier(inc))
     return forms.build_resolve(config, inc)
 
 
@@ -122,6 +133,13 @@ def handle_form_change(view: dict, *, client, service: IncidentService, config: 
     client.views_update(view_id=view["id"], hash=view.get("hash"), view=new)
 
 
+def _due(day: str | None, config: Config) -> datetime | None:
+    """A due date picked in Slack means 17:00 that day, in the configured time zone."""
+    if not day:
+        return None
+    return datetime.fromisoformat(day).replace(hour=17, tzinfo=config.tz)
+
+
 def _next_default(inc, config: Config, now: datetime) -> datetime:
     if inc.next_update_at and inc.next_update_at > now:
         return inc.next_update_at
@@ -130,14 +148,24 @@ def _next_default(inc, config: Config, now: datetime) -> datetime:
 
 BUTTONS = {
     messages.BTN_UPDATE: "update", messages.BTN_ROLES: "roles", messages.BTN_NOTE: "note",
-    messages.BTN_TIMELINE: "timeline", messages.BTN_RESOLVE: "resolve",
+    messages.BTN_TIMELINE: "timeline", messages.BTN_RESOLVE: "resolve", messages.BTN_TASKS: "tasks",
 }
+OVERFLOW = {"timeline": "timeline", "tasks": "tasks"}
 
 
 def handle_button(action_id: str, value: str, *, user_id: str, channel_id: str, trigger_id: str, client,
                   service: IncidentService, config: Config, now: datetime) -> None:
-    """A click on one of the buttons on the pinned incident message."""
-    kind = BUTTONS.get(action_id)
+    """A click on one of the buttons on the pinned incident message. For the
+    overflow menu, value is "<kind>:<incident id>"."""
+    if action_id == messages.BTN_LINK:
+        return  # a link button: Slack opens the URL, nothing to do here
+    if action_id == messages.BTN_MORE:
+        item, _, value = (value or "").partition(":")
+        if item == "link":
+            return
+        kind = OVERFLOW.get(item)
+    else:
+        kind = BUTTONS.get(action_id)
 
     def tell(text: str) -> None:
         client.chat_postEphemeral(channel=channel_id, user=user_id, text=text)
@@ -152,7 +180,7 @@ def handle_button(action_id: str, value: str, *, user_id: str, channel_id: str, 
     if kind == "timeline":
         tell(service.timeline(inc.id))
         return
-    if not inc.is_open and kind != "note":
+    if not inc.is_open and kind not in ("note", "tasks"):
         tell(f"{service.identifier(inc)} is already resolved.")
         return
     client.views_open(trigger_id=trigger_id, view=_form_for(kind, inc, service, config, now))
@@ -195,6 +223,13 @@ def handle_submission(callback_id: str, view: dict, user_id: str, *, service: In
                 return
             ack()
             service.assign_roles(int(view["private_metadata"]), roles, user_id)
+        elif callback_id == forms.TASKS:
+            form = forms.parse_tasks(values, view.get("private_metadata", ""))
+            ack()
+            service.set_tasks_done(form.incident_id, set(form.done), set(form.shown), user_id)
+            if form.title:
+                service.add_task(form.incident_id, form.title, user_id, assignee=form.assignee,
+                                 due_at=_due(form.due, config))
         elif callback_id == forms.NOTE:
             text, errors = forms.parse_note(values)
             if errors:

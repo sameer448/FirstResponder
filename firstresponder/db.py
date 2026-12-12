@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text, create_engine, select
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text, create_engine, delete, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -120,11 +120,76 @@ class ApiKey(Base):
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class Task(Base):
+    """A follow-up task (action item) on an incident."""
+
+    __tablename__ = "tasks"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    incident_id: Mapped[int] = mapped_column(ForeignKey("incidents.id"), index=True)
+    title: Mapped[str] = mapped_column(String(300))
+    assignee: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    done_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    done_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    @property
+    def is_done(self) -> bool:
+        return self.done_at is not None
+
+
+class User(Base):
+    """A web UI account. admin: everything; viewer: read incidents, add notes and tasks."""
+
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    username: Mapped[str] = mapped_column(String(64), unique=True)
+    password_hash: Mapped[str] = mapped_column(String(255))
+    role: Mapped[str] = mapped_column(String(16))
+    disabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class WebSession(Base):
+    __tablename__ = "web_sessions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    csrf: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class ConfigRevision(Base):
+    """Every settings or workflow change saved from the web UI: who, when, and the full new text."""
+
+    __tablename__ = "config_revisions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    target: Mapped[str] = mapped_column(String(200))  # "config" or "workflows/<file>"
+    actor: Mapped[str] = mapped_column(String(64))
+    summary: Mapped[str] = mapped_column(String(300), default="")
+    content: Mapped[str] = mapped_column(Text)  # "" when a file was deleted
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
 def _utc(value: datetime | None) -> datetime | None:
     """SQLite drops the time zone; every stored time is UTC."""
     if value is not None and value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value
+
+
+def _fix_task(task: Task | None) -> Task | None:
+    if task is not None:
+        for attr in ("created_at", "due_at", "done_at"):
+            setattr(task, attr, _utc(getattr(task, attr)))
+    return task
 
 
 def _fix(inc: Incident | None) -> Incident | None:
@@ -326,3 +391,134 @@ class Repository:
                 return False
             key.revoked_at = at
             return True
+
+
+    # ---- tasks ------------------------------------------------------------------
+
+    def add_task(self, *, incident_id: int, title: str, assignee: str | None, due_at: datetime | None,
+                 created_by: str | None, at: datetime) -> Task:
+        with self._session.begin() as s:
+            task = Task(incident_id=incident_id, title=title, assignee=assignee, due_at=due_at,
+                        created_by=created_by, created_at=at)
+            s.add(task)
+            s.flush()
+            s.refresh(task)
+        return _fix_task(task)
+
+    def task(self, task_id: int) -> Task | None:
+        with self._session() as s:
+            return _fix_task(s.get(Task, task_id))
+
+    def tasks(self, incident_id: int | None = None, *, state: str = "all", assignee: str | None = None,
+              limit: int = 500) -> list[Task]:
+        """Oldest first. state: open | done | all."""
+        query = select(Task).order_by(Task.id).limit(limit)
+        if incident_id is not None:
+            query = query.where(Task.incident_id == incident_id)
+        if state == "open":
+            query = query.where(Task.done_at.is_(None))
+        elif state == "done":
+            query = query.where(Task.done_at.is_not(None))
+        if assignee is not None:
+            query = query.where(Task.assignee == assignee)
+        with self._session() as s:
+            return [_fix_task(t) for t in s.scalars(query).all()]
+
+    def update_task(self, task_id: int, **fields) -> Task:
+        with self._session.begin() as s:
+            task = s.get(Task, task_id)
+            if task is None:
+                raise KeyError(task_id)
+            for key, value in fields.items():
+                setattr(task, key, value)
+            s.flush()
+            s.refresh(task)
+        return _fix_task(task)
+
+    def task_counts(self, incident_id: int) -> tuple[int, int]:
+        """(done, total)"""
+        rows = self.tasks(incident_id)
+        return sum(1 for t in rows if t.is_done), len(rows)
+
+    # ---- web users and sessions --------------------------------------------------
+
+    def add_user(self, *, username: str, password_hash: str, role: str, at: datetime) -> User:
+        with self._session.begin() as s:
+            user = User(username=username, password_hash=password_hash, role=role, disabled=False, created_at=at)
+            s.add(user)
+            s.flush()
+            s.refresh(user)
+        return user
+
+    def user(self, user_id: int) -> User | None:
+        with self._session() as s:
+            return s.get(User, user_id)
+
+    def user_by_name(self, username: str) -> User | None:
+        with self._session() as s:
+            return s.scalars(select(User).where(User.username == username)).first()
+
+    def users(self) -> list[User]:
+        with self._session() as s:
+            return list(s.scalars(select(User).order_by(User.username)).all())
+
+    def update_user(self, user_id: int, **fields) -> User:
+        with self._session.begin() as s:
+            user = s.get(User, user_id)
+            if user is None:
+                raise KeyError(user_id)
+            for key, value in fields.items():
+                setattr(user, key, value)
+            s.flush()
+            s.refresh(user)
+        return user
+
+    def add_session(self, *, token_hash: str, user_id: int, csrf: str, at: datetime, expires_at: datetime) -> None:
+        with self._session.begin() as s:
+            s.add(WebSession(token_hash=token_hash, user_id=user_id, csrf=csrf, created_at=at, expires_at=expires_at))
+
+    def session_by_hash(self, token_hash: str) -> WebSession | None:
+        with self._session() as s:
+            row = s.scalars(select(WebSession).where(WebSession.token_hash == token_hash)).first()
+        if row is not None:
+            row.expires_at, row.created_at = _utc(row.expires_at), _utc(row.created_at)
+        return row
+
+    def delete_sessions(self, *, token_hash: str | None = None, user_id: int | None = None,
+                        expired_before: datetime | None = None) -> None:
+        query = delete(WebSession)
+        if token_hash is not None:
+            query = query.where(WebSession.token_hash == token_hash)
+        if user_id is not None:
+            query = query.where(WebSession.user_id == user_id)
+        if expired_before is not None:
+            query = query.where(WebSession.expires_at < expired_before)
+        with self._session.begin() as s:
+            s.execute(query)
+
+    # ---- settings revisions ----------------------------------------------------------
+
+    def add_revision(self, *, target: str, actor: str, summary: str, content: str, at: datetime) -> ConfigRevision:
+        with self._session.begin() as s:
+            rev = ConfigRevision(target=target, actor=actor, summary=summary[:300], content=content, at=at)
+            s.add(rev)
+            s.flush()
+            s.refresh(rev)
+        return rev
+
+    def revisions(self, target: str | None = None, limit: int = 50) -> list[ConfigRevision]:
+        query = select(ConfigRevision).order_by(ConfigRevision.id.desc()).limit(limit)
+        if target is not None:
+            query = query.where(ConfigRevision.target == target)
+        with self._session() as s:
+            rows = list(s.scalars(query).all())
+        for r in rows:
+            r.at = _utc(r.at)
+        return rows
+
+    def revision(self, revision_id: int) -> ConfigRevision | None:
+        with self._session() as s:
+            rev = s.get(ConfigRevision, revision_id)
+        if rev is not None:
+            rev.at = _utc(rev.at)
+        return rev

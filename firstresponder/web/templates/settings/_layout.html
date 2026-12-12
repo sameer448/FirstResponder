@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}Settings{% endblock %}
+{% block body %}
+<div class="head"><div><h1>Settings</h1>
+  <div class="muted">Saved to <code>firstresponder.yaml</code> and applied at once. Every change is kept in History.</div></div></div>
+<div class="settings">
+  <nav class="subnav">
+    {% for key, label in [('general', 'General'), ('catalog', 'Severities, statuses, roles'), ('types', 'Incident types'), ('fields', 'Custom fields'), ('workflows', 'Workflows')] %}
+    <a href="/settings/{{ key }}" class="{{ 'on' if section == key }}">{{ label }}</a>{% endfor %}
+    <div class="label">Integrations</div>
+    {% for key, label in [('webhooks', 'Webhooks'), ('apikeys', 'API keys')] %}
+    <a href="/settings/{{ key }}" class="{{ 'on' if section == key }}">{{ label }}</a>{% endfor %}
+    <div class="label">Access and audit</div>
+    {% for key, label in [('users', 'Users'), ('history', 'History'), ('yaml', 'Edit as YAML')] %}
+    <a href="/settings/{{ key }}" class="{{ 'on' if section == key }}">{{ label }}</a>{% endfor %}
+  </nav>
+  <div>{% block settings %}{% endblock %}</div>
+</div>
+{% endblock %}

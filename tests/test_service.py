@@ -136,8 +136,10 @@ class LifecycleTest(unittest.TestCase):
         s = self.svc.slack
         post = str(s.posts_to("C0INCIDENT")[-1]["blocks"])
         self.assertIn("Update #1", post)
-        self.assertIn("Status: Investigating → Contained", post)
-        self.assertIn("Severity: SEV1 - Critical → SEV2 - High", post)
+        self.assertIn("*Status:* ~Investigating~ → *Contained*", post)
+        self.assertIn("*Severity:* ~SEV1 - Critical~ → *SEV2 - High*", post)
+        topic = s.called("conversations_setTopic")[-1]["topic"]
+        self.assertEqual(topic, ":large_orange_circle: SEV2 - High · :shield: Contained · IR-1")
         self.assertIn("• Review logs", post)
         self.assertEqual(s.called("chat_deleteScheduledMessage")[0]["scheduled_message_id"], "Q2")
         self.assertEqual(len(s.called("chat_scheduleMessage")), 2)

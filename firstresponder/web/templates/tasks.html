@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% from "macros.html" import person, task_box with context %}
+{% block title %}Tasks{% endblock %}
+{% block body %}
+<div class="head"><div><h1>Tasks</h1><div class="muted">Follow-ups from every incident.</div></div>
+  <nav class="tabs">
+    {% for key, label in [('open', 'Open'), ('done', 'Done'), ('all', 'All')] %}
+    <a href="?state={{ key }}" class="{{ 'on' if state == key }}">{{ label }}</a>{% endfor %}
+  </nav>
+</div>
+<div class="card flush">
+  {% if rows %}
+  <table>
+    <thead><tr><th></th><th>Task</th><th>Incident</th><th>Owner</th><th>Due</th><th>Created</th></tr></thead>
+    <tbody>
+    {% for t in rows %}
+    {% set inc = incidents.get(t.incident_id) %}
+    <tr>
+      <td>{{ task_box(t, '/tasks?state=' ~ state) }}</td>
+      <td>{{ t.title }}</td>
+      <td class="nowrap">{% if inc %}<a href="/incidents/{{ inc.id }}?tab=tasks"><code>{{ ident(inc) }}</code></a> <span class="muted small">{{ inc.name | truncate(40) }}</span>{% endif %}</td>
+      <td>{{ person(t.assignee) }}</td>
+      <td class="nowrap">{% if t.due_at %}{{ t.due_at | local('%b %d') }}{% if t.due_at < now and not t.is_done %} <span class="badge warn">overdue</span>{% endif %}{% endif %}</td>
+      <td class="nowrap muted">{{ t.created_at | ago }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<div class="empty">No tasks here.</div>{% endif %}
+</div>
+{% endblock %}

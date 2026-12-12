@@ -1,0 +1,31 @@
+{% extends "settings/_layout.html" %}
+{% from "macros.html" import csrf_field with context %}
+{% block settings %}
+{% if not api_enabled %}<div class="flash warn">The REST API is turned off (<code>api.enabled: false</code>). Keys work once it is on.</div>{% endif %}
+<div class="card flush">
+  <h2 class="pad">API keys</h2>
+  <p class="muted pad">For your SIEM, SOAR or scripts: <code>Authorization: Bearer fr_…</code>. Only a hash is stored.</p>
+  {% if keys %}
+  <table>
+    <thead><tr><th>Name</th><th>Access</th><th>Key starts</th><th>Created</th><th>Last used</th><th></th></tr></thead>
+    <tbody>
+    {% for k in keys %}
+    <tr><td><strong>{{ k.name }}</strong></td><td>{{ 'read and write' if k.can_write else 'read' }}</td><td class="id">fr_{{ k.prefix }}…</td>
+      <td class="small muted">{{ k.created_at | local }}</td><td class="small muted">{{ k.last_used_at | local if k.last_used_at else 'never' }}</td>
+      <td class="right">{% if k.revoked_at %}<span class="badge open">revoked</span>{% else %}
+        <form class="inline" method="post" action="/settings/apikeys/{{ k.name }}/revoke" data-confirm="Revoke {{ k.name }}? Anything using it stops working.">{{ csrf_field() }}<button class="btn small danger">Revoke</button></form>{% endif %}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<div class="empty">No API keys.</div>{% endif %}
+</div>
+<form class="card" method="post" action="/settings/apikeys">
+  {{ csrf_field() }}
+  <h2>Create a key</h2>
+  <div class="row">
+    <div class="grow field"><label for="kn">Name</label><input id="kn" type="text" name="name" required placeholder="siem-export" pattern="[a-z0-9][a-z0-9-]{0,23}"></div>
+    <div class="field"><label class="check"><input type="checkbox" name="write"> Allow declaring and changing incidents</label></div>
+    <div class="field"><button class="btn primary">Create key</button></div>
+  </div>
+</form>
+{% endblock %}

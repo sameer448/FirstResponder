@@ -1,0 +1,40 @@
+{% extends "settings/_layout.html" %}
+{% from "macros.html" import csrf_field, link_rows with context %}
+{% block settings %}
+<form method="post" action="/settings/general">
+  {{ csrf_field() }}
+  {% for title, items in groups %}
+  <div class="card">
+    <h2>{{ title }}</h2>
+    {% for key, kind, label, help in items %}
+    <div class="field">
+      {% if kind == 'bool' %}
+        <label class="check"><input type="checkbox" name="{{ key }}" {{ 'checked' if values[key] }}> {{ label }}</label>
+      {% else %}
+        <label for="f-{{ key }}">{{ label }}</label>
+        {% if kind == 'type' %}
+          <select id="f-{{ key }}" name="{{ key }}"><option value="">None</option>
+            {% for t in config.incident_types %}<option value="{{ t.slug }}" {{ 'selected' if values[key] == t.slug }}>{{ t.name }}</option>{% endfor %}
+          </select>
+        {% elif kind == 'tz' %}
+          <select id="f-{{ key }}" name="{{ key }}">
+            {% for tz in timezones %}<option {{ 'selected' if values[key] == tz }}>{{ tz }}</option>{% endfor %}
+          </select>
+        {% else %}
+          <input id="f-{{ key }}" type="{{ 'number' if kind in ('int', 'int0') else 'text' }}" name="{{ key }}" value="{{ values[key] }}"
+            {% if kind == 'int' %}min="1"{% elif kind == 'int0' %}min="0"{% endif %}>
+        {% endif %}
+      {% endif %}
+      {% if help %}<div class="help">{{ help }}</div>{% endif %}
+    </div>
+    {% endfor %}
+  </div>
+  {% endfor %}
+  <div class="card">
+    <h2>Bookmarks in every incident channel</h2>
+    <p class="muted">Your incident response plan, escalation contacts, status page. Incident types can add their own.</p>
+    {{ link_rows('bookmarks', bookmarks) }}
+  </div>
+  <button class="btn primary">Save settings</button>
+</form>
+{% endblock %}

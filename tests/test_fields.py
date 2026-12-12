@@ -193,9 +193,9 @@ class ServiceTest(unittest.TestCase):
     def test_values_are_stored_and_shown_on_the_pinned_message(self):
         self.assertEqual(self.svc.repo.get(self.inc.id).custom_fields["users_affected"], 12)
         kickoff = str(self.s.posts_to("C0INCIDENT")[0]["blocks"])
-        self.assertIn("*Affected systems:* Email, VPN", kickoff)
-        self.assertIn("*Customer impact:* Yes", kickoff)
-        self.assertIn("*Detected at:* <!date^", kickoff)
+        self.assertIn("*Affected systems*\\nEmail, VPN", kickoff)
+        self.assertIn("*Customer impact*\\nYes", kickoff)
+        self.assertIn("*Detected at*\\n<!date^", kickoff)
         self.assertNotIn("SEC-101", kickoff)  # show_on_pinned_message: false
         self.assertEqual(self.received[0]["incident"]["custom_fields"]["attack_vector"], "Phishing")
 
@@ -206,8 +206,9 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(inc.custom_fields["affected_systems"], ["Email", "VPN"])  # untouched
         self.assertEqual((inc.custom_fields["users_affected"], inc.custom_fields["legal_contact"]), (40, "U0LEGAL"))
         post = str(self.s.posts_to("C0INCIDENT")[-1]["blocks"])
-        self.assertIn("Users affected: 12 → 40", post)
-        self.assertIn("Customer impact: Yes → No", post)
+        self.assertIn("*Users affected:* ~12~ → *40*", post)
+        self.assertIn("*Customer impact:* ~Yes~ → *No*", post)
+        self.assertIn("*Legal contact:* ~_not set_~ → *<@U0LEGAL>*", post)
         changed = [e["data"] for e in self.received if e["type"] == events.CUSTOM_FIELD_CHANGED]
         self.assertEqual({c["field"]: (c["from"], c["to"]) for c in changed},
                          {"users_affected": (12, 40), "customer_impact": (True, False), "legal_contact": (None, "U0LEGAL")})

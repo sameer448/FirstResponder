@@ -1,0 +1,35 @@
+{% extends "settings/_layout.html" %}
+{% from "macros.html" import csrf_field with context %}
+{% block settings %}
+<div class="card flush">
+  <h2 class="pad">Custom fields <a class="btn small primary" href="/settings/fields/new">+ New field</a></h2>
+  <p class="muted pad">Shown on the declare, update and resolve forms in Slack. Order matters: a field can only depend on fields above it.</p>
+  {% if fields %}
+  <table>
+    <thead><tr><th>Name</th><th>Type</th><th>Forms</th><th>Shown when</th><th></th></tr></thead>
+    <tbody>
+    {% for f in fields %}
+    <tr>
+      <td><a href="/settings/fields/{{ f.slug }}"><strong>{{ f.name }}</strong></a><div class="small muted"><code>{{ f.slug }}</code></div></td>
+      <td class="small">{{ f.type | replace('_', ' ') }}</td>
+      <td class="small">{% for form in f.forms %}{{ form }}{% if form in f.required_on %}<strong>*</strong>{% endif %}{{ ', ' if not loop.last }}{% endfor %}</td>
+      <td class="small">
+        {% if f.incident_types %}type: {{ f.incident_types | join(', ') }}<br>{% endif %}
+        {% if f.severities %}severity: {{ f.severities | join(', ') }}<br>{% endif %}
+        {% for slug, values in f.when_fields %}{{ slug }} = {{ values | join(' or ') }}<br>{% endfor %}
+        {% if not f.conditional %}<span class="muted">always</span>{% endif %}
+      </td>
+      <td class="right nowrap">
+        <form class="inline" method="post" action="/settings/fields/{{ f.slug }}/move">{{ csrf_field() }}<input type="hidden" name="direction" value="up"><button class="btn small" {{ 'disabled' if loop.first }} title="Move up">↑</button></form>
+        <form class="inline" method="post" action="/settings/fields/{{ f.slug }}/move">{{ csrf_field() }}<input type="hidden" name="direction" value="down"><button class="btn small" {{ 'disabled' if loop.last }} title="Move down">↓</button></form>
+        <a class="btn small" href="/settings/fields/{{ f.slug }}">Edit</a>
+        <form class="inline" method="post" action="/settings/fields/{{ f.slug }}/delete" data-confirm="Delete the field {{ f.name }}? Values already on incidents are kept.">{{ csrf_field() }}<button class="btn small danger">Delete</button></form>
+      </td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<div class="empty">No custom fields yet.</div>{% endif %}
+  <p class="muted small pad">* required on that form.</p>
+</div>
+{% endblock %}

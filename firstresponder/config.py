@@ -27,6 +27,7 @@ class Link:
 class Choice:
     slug: str
     name: str
+    emoji: str = ""  # Slack emoji code, e.g. ":red_circle:"
 
 
 @dataclass(frozen=True)
@@ -68,19 +69,33 @@ class ApiSettings:
     port: int = 8080
 
 
+@dataclass(frozen=True)
+class WebSettings:
+    """The web UI. It is served on the API's host and port."""
+
+    enabled: bool = False
+    public_url: str | None = None  # e.g. https://firstresponder.example.com; used for links from Slack
+    session_hours: int = 12
+
+
 DEFAULT_SEVERITIES = (
-    Choice("sev1", "SEV1 - Critical"),
-    Choice("sev2", "SEV2 - High"),
-    Choice("sev3", "SEV3 - Medium"),
-    Choice("sev4", "SEV4 - Low"),
+    Choice("sev1", "SEV1 - Critical", ":red_circle:"),
+    Choice("sev2", "SEV2 - High", ":large_orange_circle:"),
+    Choice("sev3", "SEV3 - Medium", ":large_yellow_circle:"),
+    Choice("sev4", "SEV4 - Low", ":large_blue_circle:"),
 )
+# Severities without an emoji get one by position (most severe first).
+SEVERITY_EMOJI = (":red_circle:", ":large_orange_circle:", ":large_yellow_circle:", ":large_blue_circle:",
+                  ":white_circle:")
 DEFAULT_STATUSES = (
-    Choice("investigating", "Investigating"),
-    Choice("identified", "Identified"),
-    Choice("contained", "Contained"),
-    Choice("monitoring", "Monitoring"),
+    Choice("investigating", "Investigating", ":mag:"),
+    Choice("identified", "Identified", ":dart:"),
+    Choice("contained", "Contained", ":shield:"),
+    Choice("monitoring", "Monitoring", ":eyes:"),
 )
-RESOLVED = Choice("resolved", "Resolved")
+STATUS_EMOJI = {"investigating": ":mag:", "identified": ":dart:", "contained": ":shield:",
+                "mitigated": ":shield:", "monitoring": ":eyes:", "resolved": ":white_check_mark:"}
+RESOLVED = Choice("resolved", "Resolved", ":white_check_mark:")
 # The Incident Lead is built in (every incident has one); these are the extra roles.
 DEFAULT_ROLES = (
     Choice("comms", "Communications Lead"),
@@ -97,6 +112,7 @@ class Config:
     channel_prefix: str = "ir"
     channel_date_format: str = "%Y-%m-%d"
     private_channels: bool = True
+    set_channel_topic: bool = True
     timezone: str = "UTC"
     announce_channel: str | None = None
     severities: tuple[Choice, ...] = DEFAULT_SEVERITIES
@@ -111,6 +127,7 @@ class Config:
     default_bookmarks: tuple[Link, ...] = ()
     webhooks: tuple[WebhookTarget, ...] = ()
     api: ApiSettings = field(default_factory=ApiSettings)
+    web: WebSettings = field(default_factory=WebSettings)
     custom_fields: tuple = ()  # tuple[fields.FieldDef, ...]
     workflows_dir: str = "workflows"  # relative to this config file
 
@@ -139,11 +156,21 @@ class Config:
             return RESOLVED
         return next((s for s in self.statuses if s.slug == slug), None)
 
+    def severity_emoji(self, slug: str | None) -> str:
+        for i, sev in enumerate(self.severities):
+            if sev.slug == slug:
+                return sev.emoji or SEVERITY_EMOJI[min(i, len(SEVERITY_EMOJI) - 1)]
+        return ":grey_question:"
+
+    def status_emoji(self, slug: str | None) -> str:
+        found = self.status(slug)
+        return (found.emoji if found else "") or STATUS_EMOJI.get(slug or "", ":small_blue_diamond:")
+
 
 _TOP_KEYS = {
     "slash_command", "identifier_prefix", "channel", "announce_channel", "severities", "statuses", "roles",
     "incident_types", "default_incident_type", "default_next_update_minutes", "reminder_minutes_before",
-    "pin_kickoff_message", "zoom", "default_bookmarks", "webhooks", "api", "custom_fields", "workflows_dir",
+    "pin_kickoff_message", "zoom", "default_bookmarks", "webhooks", "api", "web", "custom_fields", "workflows_dir",
 }
 _FIELD_KEYS = {"slug", "name", "type", "forms", "required", "options", "description", "show_when",
                "show_on_pinned_message"}
@@ -284,6 +311,21 @@ def _webhooks(raw) -> tuple[WebhookTarget, ...]:
     return tuple(out)
 
 
+def _web(raw) -> WebSettings:
+    raw = _mapping(raw, "web")
+    unknown = set(raw) - {"enabled", "public_url", "session_hours"}
+    if unknown:
+        raise ConfigError(f"web: unknown keys {sorted(unknown)}")
+    url = str(raw.get("public_url") or "").strip().rstrip("/") or None
+    if url and not (url.startswith("https://") or _LOCAL_HTTP.match(url + "/")):
+        raise ConfigError("web.public_url must use https:// (plain http is only allowed for localhost)")
+    return WebSettings(
+        enabled=bool(raw.get("enabled", False)),
+        public_url=url,
+        session_hours=_int(raw.get("session_hours"), "web.session_hours", 12, 1),
+    )
+
+
 def _api(raw) -> ApiSettings:
     raw = _mapping(raw, "api")
     unknown = set(raw) - {"enabled", "host", "port"}
@@ -297,6 +339,7 @@ def _api(raw) -> ApiSettings:
 _TYPE_KEYS = {"name", "channel_slug", "invite_users", "invite_groups", "bookmarks", "zoom"}
 _SLACK_USER_ID = re.compile(r"^[UW][A-Z0-9]{5,}$")
 _SLACK_CHANNEL_ID = re.compile(r"^[CG][A-Z0-9]{5,}$")
+_EMOJI = re.compile(r"^:[a-z0-9_+'-]{1,60}:$")
 
 
 def _mapping(raw, where: str) -> dict:
@@ -351,11 +394,17 @@ def _choices(raw, where: str, default: tuple[Choice, ...]) -> tuple[Choice, ...]
             item = {"name": item}
         if not isinstance(item, dict) or not item.get("name"):
             raise ConfigError(f"{where}[{i}] needs a name")
+        unknown = set(item) - {"slug", "name", "emoji"}
+        if unknown:
+            raise ConfigError(f"{where}[{i}]: unknown keys {sorted(unknown)}")
         name = str(item["name"]).strip()
         slug = slugify(str(item.get("slug") or name))
         if not slug:
             raise ConfigError(f"{where}[{i}] needs a slug made of letters or numbers")
-        out.append(Choice(slug, name))
+        emoji = str(item.get("emoji") or "").strip()
+        if emoji and not _EMOJI.match(emoji):
+            raise ConfigError(f"{where}[{i}].emoji must be a Slack emoji code such as :red_circle:")
+        out.append(Choice(slug, name, emoji))
     if not out:
         raise ConfigError(f"{where} needs at least one entry")
     if len({c.slug for c in out}) != len(out):
@@ -418,6 +467,9 @@ def parse_config(data) -> Config:
         raise ConfigError("slash_command must be one lowercase word starting with /, e.g. /ir")
 
     channel = _mapping(data.get("channel"), "channel")
+    unknown = set(channel) - {"prefix", "date_format", "timezone", "private", "set_topic"}
+    if unknown:
+        raise ConfigError(f"channel: unknown keys {sorted(unknown)}")
     tz = str(channel.get("timezone", "UTC"))
     try:
         ZoneInfo(tz)
@@ -441,6 +493,7 @@ def parse_config(data) -> Config:
         channel_prefix=str(channel.get("prefix", "ir")),
         channel_date_format=str(channel.get("date_format", "%Y-%m-%d")),
         private_channels=bool(channel.get("private", True)),
+        set_channel_topic=bool(channel.get("set_topic", True)),
         timezone=tz,
         announce_channel=str(announce) if announce else None,
         severities=severities,
@@ -459,6 +512,7 @@ def parse_config(data) -> Config:
         default_bookmarks=_links(data.get("default_bookmarks"), "default_bookmarks"),
         webhooks=_webhooks(data.get("webhooks")),
         api=_api(data.get("api")),
+        web=_web(data.get("web")),
         custom_fields=_custom_fields(data.get("custom_fields"), types, severities),
         workflows_dir=str(data.get("workflows_dir") or "workflows"),
     )

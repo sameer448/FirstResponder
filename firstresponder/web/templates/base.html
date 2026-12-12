@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}FirstResponder{% endblock %} · FirstResponder</title>
+  <link rel="stylesheet" href="/static/app.css?v={{ version }}">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23b3261e'/%3E%3Cpath d='M16 6l9 18H7z' fill='white'/%3E%3C/svg%3E">
+  <script src="/static/app.js?v={{ version }}" defer></script>
+</head>
+<body>
+<div class="shell">
+  <aside class="side">
+    <div class="brand"><span class="logo">▲</span> FirstResponder</div>
+    <nav class="nav">
+      <a href="/" class="{{ 'on' if path == '/' }}">Dashboard</a>
+      <a href="/incidents" class="{{ 'on' if path.startswith('/incidents') }}">Incidents</a>
+      <a href="/tasks" class="{{ 'on' if path.startswith('/tasks') }}">Tasks</a>
+      <a href="/runs" class="{{ 'on' if path.startswith('/runs') }}">Workflow runs</a>
+      {% if view.can('admin') %}
+      <div class="label">Admin</div>
+      <a href="/settings/general" class="{{ 'on' if path.startswith('/settings') }}">Settings</a>
+      {% endif %}
+    </nav>
+    <div class="who">
+      Signed in as <strong>{{ user.username }}</strong> <span class="muted">({{ user.role }})</span>
+      <div class="actions">
+        <a href="/account" class="small">Account</a>
+        <form method="post" action="/logout" class="inline">{% from "macros.html" import csrf_field with context %}{{ csrf_field() }}<button class="btn link small">Sign out</button></form>
+      </div>
+      <div class="muted small">v{{ version }}</div>
+    </div>
+  </aside>
+  <main class="main">
+    {% for kind, text in flashes %}<div class="flash {{ kind }}">{{ text }}</div>{% endfor %}
+    {% if secret %}
+    <div class="secret"><strong>{{ secret[0] }}</strong>: copy it now. It will not be shown again.
+      <code id="secret-value">{{ secret[1] }}</code>
+      <button class="btn small" data-copy="secret-value">Copy</button></div>
+    {% endif %}
+    {% block body %}{% endblock %}
+  </main>
+</div>
+</body>
+</html>

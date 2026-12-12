@@ -2,7 +2,9 @@
 
 Open-source, Slack-native incident management. Declare an incident with one
 command and get a ready-to-work private channel. Then run the whole incident
-from Slack: updates, lead handover, timeline and resolution.
+from Slack: updates, roles, tasks, timeline and resolution. A web UI shows
+every incident, drafts the retrospective and manages the settings, custom
+fields and workflows.
 
 ```
 /ir security
@@ -12,7 +14,8 @@ from Slack: updates, lead handover, timeline and resolution.
             • invites the declarer plus the people and groups mapped to the incident type
             • creates a Zoom bridge (optional)
             • bookmarks the IR plan, the type's playbook and the bridge
-            • posts and pins the kickoff: summary, current status, next steps, next update
+            • posts and pins the incident card: severity, status, people, summary, next steps
+            • sets the channel topic (🔴 SEV1 · 🔍 Investigating · IR-12) and keeps it current
             • schedules a reminder before the next update is due
             • optionally tells an announcement channel (identifier, type and severity only)
 ```
@@ -27,18 +30,49 @@ Apache-2.0 licensed.
 | `/ir update` | incident channel | Posts a status update: status, severity, current status, next steps, next update. Moves the reminder. |
 | `/ir lead [@person]` | incident channel | Takes the lead yourself, or hands it to someone (they are added to the channel). |
 | `/ir roles` | incident channel | Assigns roles: Incident Lead, Communications Lead, Technical Lead, Scribe (configurable). Assignees are added to the channel. |
+| `/ir task <text> [@person]` | incident channel | Adds a follow-up task, optionally with an owner. |
+| `/ir tasks` | incident channel | Opens the task list: tick tasks off, add new ones with an owner and due date. |
 | `/ir note <text>` | incident channel | Adds a note to the timeline. |
 | `/ir timeline` | incident channel | Shows the timeline (only you see it). |
 | `/ir resolve` | incident channel | Resolves the incident, records the resolution and duration, cancels the reminder. |
 | `/ir run [workflow]` | incident channel | Lists the manual workflows, or runs one on this incident. |
 | `/ir help` | anywhere | Lists the commands. |
 
-The pinned message at the top of every incident channel has buttons for
-**Post update**, **Assign roles**, **Add note**, **Timeline** and **Resolve**.
-The message is edited in place after every update and role change, so it
-always shows the current status, severity, roles and next steps. When the
-incident is resolved, the buttons are removed and the message shows how long
-the incident took.
+### The incident channel
+
+The **incident card** pinned at the top of the channel is edited in place
+after every update, role change and task change, so it always shows the
+current state:
+
+```
+🔴 IR-12: Phishing of finance team
+🔴 SEV1 - Critical · 🔍 Investigating · 🏷 Security · Declared today at 2:04 PM by @sam
+Incident Lead @sam        Communications Lead @alex
+Technical Lead @jo        Next update today at 3:00 PM
+──────────────
+📝 Summary          📍 Current status          ▶️ Next steps
+──────────────
+Affected systems: Email, VPN      Attack vector: Phishing
+☑️ Tasks 2/5 done · 📣 3 updates
+[📣 Post update] [👥 Roles] [☑️ Tasks] [📝 Note] [🎥 Join bridge] [✅ Resolve] [⋯ Timeline, Open in web UI]
+```
+
+Updates show what changed as `~before~ → after`. The channel topic shows
+severity and status, and changes only when they do (Slack posts a line each
+time the topic changes). Reminders come with a **Post update** button. When
+the incident is resolved, the card loses its buttons, and a summary is posted
+with the time to resolve, the number of updates and any tasks still open.
+
+Severity and status emoji are configurable (`emoji: ":fire:"` on any
+severity or status); severities without one get 🔴 🟠 🟡 🔵 ⚪ by position.
+
+### Follow-up tasks
+
+Tasks are the action items of an incident: `/ir task Rotate the leaked key @alex`,
+the **Tasks** button, a workflow step (`incident.add_task`), the web UI or the
+API. Owners are added to the channel. Tasks can still be added and ticked off
+after the incident is resolved, and every open task shows on the web UI's
+**Tasks** page.
 
 ## Quick start (a test workspace on your own computer)
 
@@ -69,6 +103,56 @@ needs no public URL, tunnel or open port.
 4. In Slack, type `/ir security`.
 
 Incident data is stored in SQLite (`firstresponder.db`) by default.
+
+5. **Optional: the web UI.** In `firstresponder.yaml` set `web: {enabled: true}`,
+   create your account and restart:
+   ```
+   .venv\Scripts\python -m firstresponder user create admin --role admin
+   ```
+   Then open http://127.0.0.1:8080 and sign in.
+
+## Web UI
+
+The web UI runs inside the same process as the bot (no extra service), on
+`api.host`:`api.port` (default `127.0.0.1:8080`).
+
+| Page | What it shows |
+|---|---|
+| Dashboard | Open incidents by severity, overdue updates, incidents and mean time to resolve over 30 days, open tasks |
+| Incidents | Search and filter every incident; each one has an overview, tasks, the timeline, workflow runs and a **retrospective** draft (Markdown, ready for your wiki) |
+| Tasks | Every follow-up across incidents; tick them off here or in Slack |
+| Workflow runs | Each run with the result of every step |
+| Settings | General settings, severities / statuses / roles, incident types (who to invite, playbooks), custom fields (with conditions), workflows (YAML editor with check and dry run), webhooks, API keys, users, the raw YAML, and the change history |
+
+**Settings stay in `firstresponder.yaml`.** You can keep editing the file by
+hand or keep it in git. Every save from the web UI:
+- is checked in full first (the config, and that every workflow still loads
+  with it); a bad change is refused and nothing changes;
+- keeps the comments in your file;
+- applies at once, without a restart (only the slash command, the web
+  address, and turning the web UI or API on or off need one);
+- is recorded in **History** with who made it and the full text, so any
+  earlier version can be restored in one click.
+
+**Accounts.** Three roles: `viewer` (read), `responder` (add notes and tasks),
+`admin` (everything, including settings, API keys and users). Manage them in
+**Settings → Users** or from the command line:
+
+```
+python -m firstresponder user create alex --role responder   # asks for a password
+python -m firstresponder user create ops --role viewer --generate
+python -m firstresponder user list
+python -m firstresponder user passwd alex
+python -m firstresponder user disable alex
+```
+
+Passwords are hashed with scrypt; sessions are server-side, expire after
+`web.session_hours` (default 12), and every form carries a CSRF token. Five
+failed sign-ins lock that user name from that address for 15 minutes. Pages
+are served with a strict Content-Security-Policy and load nothing from the
+internet. Set `web.public_url` (e.g. `https://firstresponder.example.com`) to
+get **Open in web UI** links in Slack; keep `api.host: 127.0.0.1` and put a
+reverse proxy with TLS in front if people reach it from other machines.
 
 ## Custom fields
 
@@ -202,6 +286,7 @@ invites, bridge and kickoff message are in place.
 | `incident.add_note` | `text`: add a timeline note |
 | `incident.set_field` | `field` (custom field slug), `value` |
 | `incident.assign_role` | `role` (`lead` or a role slug), `user` |
+| `incident.add_task` | `title`; `assignee` (a Slack user ID, e.g. `"{{ incident.lead }}"`), `due_in_hours` |
 | `http.request` | `url`; `method` (default POST), `json` or `body`, `headers`, `headers_from_env`, `timeout` (seconds) |
 
 Every step can have a `name` and `continue_on_error: true`. Otherwise the
@@ -274,6 +359,10 @@ Keys are shown once and stored only as a hash. Send them as
 | `POST /api/v1/incidents/{id}/notes` | write | Add a timeline note |
 | `POST /api/v1/incidents/{id}/roles` | write | Assign roles, e.g. `{"lead": "U…", "roles": {"comms": "U…"}}` |
 | `POST /api/v1/incidents/{id}/resolve` | write | Resolve |
+| `GET /api/v1/incidents/{id}/tasks` · `GET /api/v1/tasks?state=open\|done\|all&assignee=` | read | Tasks |
+| `POST /api/v1/incidents/{id}/tasks` | write | Add a task: `{"title": "…", "assignee": "U…", "due_at": "…"}` |
+| `PATCH /api/v1/tasks/{id}` | write | `{"done": true}` or `false` |
+| `GET /api/v1/incidents/{id}/retrospective` | read | The retrospective draft as Markdown |
 
 Actions taken through the API show up in Slack and on the timeline as the
 key's name (e.g. `api:soar`).
@@ -285,7 +374,7 @@ Every change to an incident is recorded as an event:
 `incident.declared` · `incident.channel_created` · `incident.updated` ·
 `incident.status_changed` · `incident.severity_changed` · `incident.lead_changed` ·
 `incident.roles_changed` · `incident.note_added` · `incident.custom_field_changed` ·
-`incident.resolved`
+`incident.resolved` · `task.created` · `task.completed` · `task.reopened`
 
 Webhooks listed in `firstresponder.yaml` receive these events as JSON POSTs:
 
@@ -305,9 +394,13 @@ restart loses nothing.
 
 ## Production
 
-Copy `.env.example` to `.env`, add `POSTGRES_PASSWORD`, then run
+Put `firstresponder.yaml` and your `workflows/` folder in a `config/`
+folder (the web UI saves changes there, so it is mounted writable). Copy
+`.env.example` to `.env`, add `POSTGRES_PASSWORD`, then run
 `docker compose up -d`. This starts FirstResponder and Postgres. Run exactly
-**one** FirstResponder instance.
+**one** FirstResponder instance. For the web UI inside Docker, set
+`api.host: 0.0.0.0` in the config; compose publishes it on `127.0.0.1:8080`
+of the host only.
 
 ## Configuration notes
 - **Slack user groups** (`invite_groups`) need a paid Slack plan. On the free
@@ -337,11 +430,8 @@ Copy `.env.example` to `.env`, add `POSTGRES_PASSWORD`, then run
 - [x] Phase 1: event log, signed webhooks, REST API with keys, database migrations
 - [x] Phase 2: custom fields and forms (10 field types, required and conditional fields)
 - [x] Phase 3: workflows as YAML (triggers, conditions, 8 actions, templates, run log, dry-run)
-- [ ] Next: action items and follow-ups, retrospectives, scheduled workflows (e.g. every 30 minutes while open), Jira / PagerDuty / email actions, metrics
-- [ ] Workflow rules (on declare or severity change: page, post, create a ticket)
-- [ ] Postmortem draft from the timeline, follow-up action items
-- [ ] Web dashboard, metrics (time to resolve), REST API and webhooks
-- [ ] Integrations: PagerDuty/Opsgenie, Jira/Linear, status page, Google Meet
+- [x] Phase 4: web UI (dashboard, incidents, tasks, retrospectives, settings editor, users), follow-up tasks, redesigned Slack messages and channel topic
+- [ ] Next: scheduled workflows (e.g. every 30 minutes while open), Jira / PagerDuty / email actions, Sign in with Slack, status page, metrics over time
 
 ## Development
 ```

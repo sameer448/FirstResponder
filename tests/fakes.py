@@ -88,6 +88,14 @@ class FakeSlack:
         self._record("chat_deleteScheduledMessage", kw)
         return {"ok": True}
 
+    def conversations_setTopic(self, **kw):
+        self._record("conversations_setTopic", kw)
+        return {"ok": True}
+
+    def conversations_setPurpose(self, **kw):
+        self._record("conversations_setPurpose", kw)
+        return {"ok": True}
+
     def views_update(self, **kw):
         self._record("views_update", kw)
         return {"ok": True}

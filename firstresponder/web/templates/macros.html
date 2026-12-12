@@ -1,0 +1,51 @@
+{% macro csrf_field() %}<input type="hidden" name="csrf" value="{{ csrf }}">{% endmacro %}
+
+{% macro sev(slug) -%}
+<span class="badge s{{ sev_rank(slug) }}"><span class="dot"></span>{{ sev_name(slug) }}</span>
+{%- endmacro %}
+
+{% macro status(inc) -%}
+{% if inc.is_open %}<span class="badge open">{{ status_name(inc.status_slug) }}</span>
+{% else %}<span class="badge done">Resolved</span>{% endif %}
+{%- endmacro %}
+
+{% macro person(user_id) -%}
+{% if user_id %}<span title="{{ user_id }}">{{ user_id | person }}</span>{% else %}<span class="muted">unassigned</span>{% endif %}
+{%- endmacro %}
+
+{% macro task_box(task, next) -%}
+<form method="post" action="/tasks/{{ task.id }}/done" class="inline">
+  {{ csrf_field() }}
+  <input type="hidden" name="done" value="{{ '0' if task.is_done else '1' }}">
+  <input type="hidden" name="next" value="{{ next }}">
+  <button class="box {{ 'on' if task.is_done }}" title="{{ 'Reopen' if task.is_done else 'Mark done' }}"
+    {% if not view.can('responder') %}disabled{% endif %}>{{ '✓' if task.is_done }}</button>
+</form>
+{%- endmacro %}
+
+{% macro field(label, help='') -%}
+<div class="field">
+  <label>{{ label }}</label>
+  {{ caller() }}
+  {% if help %}<div class="help">{{ help }}</div>{% endif %}
+</div>
+{%- endmacro %}
+
+{% macro link_rows(id, links) -%}
+<table class="rows" id="{{ id }}">
+  <thead><tr><th>Title</th><th>URL</th><th></th></tr></thead>
+  <tbody>
+  {% for l in links %}
+    <tr><td><input type="text" name="title" value="{{ l.title }}"></td>
+        <td><input type="url" name="url" value="{{ l.url }}"></td>
+        <td class="right"><button class="btn small danger" data-del-row>Remove</button></td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+<template id="{{ id }}-tpl">
+  <tr><td><input type="text" name="title" placeholder="Playbook"></td>
+      <td><input type="url" name="url" placeholder="https://"></td>
+      <td class="right"><button class="btn small danger" data-del-row>Remove</button></td></tr>
+</template>
+<div class="actions"><button class="btn small" data-add-row="{{ id }}">+ Add link</button></div>
+{%- endmacro %}
