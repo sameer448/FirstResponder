@@ -111,6 +111,14 @@ class Config:
     default_bookmarks: tuple[Link, ...] = ()
     webhooks: tuple[WebhookTarget, ...] = ()
     api: ApiSettings = field(default_factory=ApiSettings)
+    custom_fields: tuple = ()  # tuple[fields.FieldDef, ...]
+
+    def custom_field(self, slug: str):
+        return next((f for f in self.custom_fields if f.slug == slug), None)
+
+    @property
+    def has_conditional_fields(self) -> bool:
+        return any(f.conditional for f in self.custom_fields)
 
     def webhook_routes(self, event_type: str) -> list[str]:
         return [w.name for w in self.webhooks if w.wants(event_type)]
@@ -134,8 +142,114 @@ class Config:
 _TOP_KEYS = {
     "slash_command", "identifier_prefix", "channel", "announce_channel", "severities", "statuses", "roles",
     "incident_types", "default_incident_type", "default_next_update_minutes", "reminder_minutes_before",
-    "pin_kickoff_message", "zoom", "default_bookmarks", "webhooks", "api",
+    "pin_kickoff_message", "zoom", "default_bookmarks", "webhooks", "api", "custom_fields",
 }
+_FIELD_KEYS = {"slug", "name", "type", "forms", "required", "options", "description", "show_when",
+               "show_on_pinned_message"}
+_FIELD_SLUG = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
+MAX_CUSTOM_FIELDS = 30
+
+
+def _field_conditions(raw, where: str, earlier: dict, forms: tuple) -> tuple:
+    """show_when.fields: {controller_slug: value or [values]}. A controller must be
+    a select, multi_select or checkbox defined above this field, so conditions
+    can never loop. A field on the declare form can only depend on fields that
+    are also on the declare form (nothing else has a value yet)."""
+    from .fields import CONTROLLER_TYPES
+
+    out = []
+    for slug, accepted in _mapping(raw, f"{where}.show_when.fields").items():
+        ctrl = earlier.get(slug)
+        if ctrl is None:
+            raise ConfigError(f"{where}.show_when.fields.{slug}: must name a custom field defined above this one")
+        if ctrl.type not in CONTROLLER_TYPES:
+            raise ConfigError(f"{where}.show_when.fields.{slug}: only select, multi_select and checkbox fields "
+                              "can control other fields")
+        if "declare" in forms and "declare" not in ctrl.forms:
+            raise ConfigError(f"{where}.show_when.fields.{slug}: this field is on the declare form, so {slug} "
+                              "must be on the declare form too")
+        values = tuple(accepted if isinstance(accepted, list) else [accepted])
+        if not values:
+            raise ConfigError(f"{where}.show_when.fields.{slug}: list at least one value")
+        if ctrl.type == "checkbox":
+            if any(not isinstance(v, bool) for v in values):
+                raise ConfigError(f"{where}.show_when.fields.{slug}: use true or false for a checkbox")
+        else:
+            values = tuple(str(v) for v in values)
+            unknown = [v for v in values if v not in ctrl.options]
+            if unknown:
+                raise ConfigError(f"{where}.show_when.fields.{slug}: {unknown} are not options of {slug}")
+        out.append((slug, values))
+    return tuple(out)
+
+
+def _custom_fields(raw, types, severities) -> tuple:
+    from .fields import CHOICE_TYPES, FIELD_TYPES, FORMS, FieldDef
+
+    type_slugs, severity_slugs = {t.slug for t in types}, {s.slug for s in severities}
+    out = []
+    for i, item in enumerate(_list(raw, "custom_fields")):
+        where = f"custom_fields[{i}]"
+        item = _mapping(item, where)
+        unknown = set(item) - _FIELD_KEYS
+        if unknown:
+            raise ConfigError(f"{where}: unknown keys {sorted(unknown)}")
+        slug = str(item.get("slug") or "")
+        if not _FIELD_SLUG.match(slug):
+            raise ConfigError(f"{where}.slug must be lowercase letters, numbers and _ (start with a letter), "
+                              "e.g. affected_systems")
+        where = f"custom_fields.{slug}"
+        name = str(item.get("name") or "").strip()
+        if not name or len(name) > 60:
+            raise ConfigError(f"{where} needs a name of 1-60 characters")
+        ftype = item.get("type")
+        if ftype not in FIELD_TYPES:
+            raise ConfigError(f"{where}.type must be one of {list(FIELD_TYPES)}")
+
+        forms = tuple(_list(item.get("forms", ["declare", "update"]), f"{where}.forms"))
+        if not forms or any(f not in FORMS for f in forms) or len(set(forms)) != len(forms):
+            raise ConfigError(f"{where}.forms must list one or more of {list(FORMS)}")
+        required = item.get("required", False)
+        if isinstance(required, bool):
+            required_on = forms if required else ()
+        else:
+            required_on = tuple(_list(required, f"{where}.required"))
+            if any(f not in forms for f in required_on):
+                raise ConfigError(f"{where}.required can only name forms the field is on: {list(forms)}")
+        if required_on and ftype == "checkbox":
+            raise ConfigError(f"{where}: a checkbox cannot be required (unticked is a valid answer)")
+
+        options = tuple(str(o).strip() for o in _list(item.get("options"), f"{where}.options"))
+        if ftype in CHOICE_TYPES:
+            if not 1 <= len(options) <= 100 or any(not o or len(o) > 75 for o in options):
+                raise ConfigError(f"{where}.options needs 1-100 options of 1-75 characters")
+            if len(set(options)) != len(options):
+                raise ConfigError(f"{where}.options has duplicates")
+        elif options:
+            raise ConfigError(f"{where}: only select and multi_select fields take options")
+
+        show_when = _mapping(item.get("show_when"), f"{where}.show_when")
+        if set(show_when) - {"incident_types", "severities", "fields"}:
+            raise ConfigError(f"{where}.show_when can only use incident_types, severities and fields")
+        when_fields = _field_conditions(show_when.get("fields"), where, {f.slug: f for f in out}, forms)
+        when_types = tuple(slugify(str(t)) for t in _list(show_when.get("incident_types"), f"{where}.show_when"))
+        when_sevs = tuple(slugify(str(s)) for s in _list(show_when.get("severities"), f"{where}.show_when"))
+        if set(when_types) - type_slugs:
+            raise ConfigError(f"{where}.show_when.incident_types: unknown {sorted(set(when_types) - type_slugs)}")
+        if set(when_sevs) - severity_slugs:
+            raise ConfigError(f"{where}.show_when.severities: unknown {sorted(set(when_sevs) - severity_slugs)}")
+
+        out.append(FieldDef(
+            slug=slug, name=name, type=ftype, forms=forms, required_on=required_on, options=options,
+            description=str(item.get("description") or "").strip(), incident_types=when_types,
+            severities=when_sevs, when_fields=when_fields,
+            show_on_pinned_message=bool(item.get("show_on_pinned_message", True)),
+        ))
+    if len({f.slug for f in out}) != len(out):
+        raise ConfigError("custom_fields has two fields with the same slug")
+    if len(out) > MAX_CUSTOM_FIELDS:
+        raise ConfigError(f"custom_fields can have at most {MAX_CUSTOM_FIELDS} fields")
+    return tuple(out)
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 _LOCAL_HTTP = re.compile(r"^http://(localhost|127\.0\.0\.1)(:\d+)?(/|$)")
 
@@ -319,6 +433,7 @@ def parse_config(data) -> Config:
         raise ConfigError(f"default_incident_type {default_type!r} is not one of incident_types")
 
     zoom = _mapping(data.get("zoom"), "zoom")
+    severities = _choices(data.get("severities"), "severities", DEFAULT_SEVERITIES)
     return Config(
         slash_command=command,
         identifier_prefix=str(data.get("identifier_prefix", "IR")).strip() or "IR",
@@ -327,7 +442,7 @@ def parse_config(data) -> Config:
         private_channels=bool(channel.get("private", True)),
         timezone=tz,
         announce_channel=str(announce) if announce else None,
-        severities=_choices(data.get("severities"), "severities", DEFAULT_SEVERITIES),
+        severities=severities,
         statuses=_choices(data.get("statuses"), "statuses", DEFAULT_STATUSES),
         roles=_choices(data.get("roles"), "roles", DEFAULT_ROLES),
         incident_types=types,
@@ -343,6 +458,7 @@ def parse_config(data) -> Config:
         default_bookmarks=_links(data.get("default_bookmarks"), "default_bookmarks"),
         webhooks=_webhooks(data.get("webhooks")),
         api=_api(data.get("api")),
+        custom_fields=_custom_fields(data.get("custom_fields"), types, severities),
     )
 
 

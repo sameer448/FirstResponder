@@ -10,13 +10,13 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timezone
-from typing import Callable, Literal
+from typing import Any, Callable, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
-from . import __version__
+from . import __version__, fields
 from .apikeys import verify_key
 from .events import incident_dict, payload_from_stored
 from .forms import Declaration, Update
@@ -34,6 +34,7 @@ class DeclareIn(BaseModel):
     next_steps: str = Field("", max_length=2000)
     next_update_at: datetime
     lead: str = Field(description="Slack user ID of the person who will lead the incident, e.g. U0123ABCD")
+    custom_fields: dict[str, Any] = Field(default_factory=dict, description="slug -> value; see GET /api/v1/config")
 
 
 class UpdateIn(BaseModel):
@@ -42,6 +43,8 @@ class UpdateIn(BaseModel):
     current_status: str | None = Field(None, max_length=2000)
     next_steps: str | None = Field(None, max_length=2000)
     next_update_at: datetime
+    custom_fields: dict[str, Any] = Field(default_factory=dict,
+                                          description="Fields to change; null clears one. Others keep their values.")
 
 
 class NoteIn(BaseModel):
@@ -50,6 +53,7 @@ class NoteIn(BaseModel):
 
 class ResolveIn(BaseModel):
     resolution: str = Field("", max_length=4000)
+    custom_fields: dict[str, Any] = Field(default_factory=dict)
 
 
 class RolesIn(BaseModel):
@@ -100,6 +104,12 @@ def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None
         if value is not None and not _SLACK_USER.match(value):
             raise HTTPException(422, f"{field} must be a Slack user ID such as U0123ABCD")
 
+    def check_fields(form: str, type_slug: str, severity_slug: str, submitted: dict, current: dict | None):
+        changes, errors = fields.validate(config.custom_fields, form, type_slug, severity_slug, submitted, current)
+        if errors:
+            raise HTTPException(422, {"custom_fields": errors})
+        return changes
+
     def run(fn):
         try:
             return fn()
@@ -119,6 +129,14 @@ def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None
             "severities": choices(config.severities),
             "statuses": choices(config.statuses),
             "roles": [{"slug": "lead", "name": "Incident Lead"}] + choices(config.roles),
+            "custom_fields": [
+                {"slug": f.slug, "name": f.name, "type": f.type, "forms": list(f.forms),
+                 "required_on": list(f.required_on), "options": list(f.options) or None,
+                 "description": f.description or None,
+                 "show_when": {"incident_types": list(f.incident_types), "severities": list(f.severities)}
+                 if f.conditional else None}
+                for f in config.custom_fields
+            ],
         }
 
     @app.get("/api/v1/incidents")
@@ -152,8 +170,9 @@ def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None
         when = _aware(body.next_update_at)
         if when <= clock():
             raise HTTPException(422, "next_update_at must be in the future")
+        values = fields.apply({}, check_fields("declare", body.type, body.severity, body.custom_fields, None))
         decl = Declaration(body.name.strip(), body.summary, body.type, body.severity, body.current_status,
-                           body.next_steps, when)
+                           body.next_steps, when, values)
         inc = run(lambda: service.declare(decl, body.lead, actor=actor(key)))
         return {"incident": show(repo.get(inc.id))}
 
@@ -165,12 +184,15 @@ def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None
         when = _aware(body.next_update_at)
         if when <= clock():
             raise HTTPException(422, "next_update_at must be in the future")
+        severity = body.severity or inc.severity_slug
+        changes = check_fields("update", inc.type_slug, severity, body.custom_fields, inc.custom_fields)
         upd = Update(
             body.status or inc.status_slug,
-            body.severity or inc.severity_slug,
+            severity,
             inc.current_status if body.current_status is None else body.current_status,
             inc.next_steps if body.next_steps is None else body.next_steps,
             when,
+            changes,
         )
         return {"incident": show(run(lambda: service.post_update(incident_id, upd, actor(key))))}
 
@@ -195,7 +217,10 @@ def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None
 
     @app.post("/api/v1/incidents/{incident_id}/resolve")
     def resolve(incident_id: int, body: ResolveIn, key=Depends(writer)):
-        load(incident_id)
-        return {"incident": show(run(lambda: service.resolve(incident_id, body.resolution, actor(key))))}
+        inc = load(incident_id)
+        if not inc.is_open:
+            raise HTTPException(409, f"{config.identifier_prefix}-{inc.id} is already resolved.")
+        changes = check_fields("resolve", inc.type_slug, inc.severity_slug, body.custom_fields, inc.custom_fields)
+        return {"incident": show(run(lambda: service.resolve(incident_id, body.resolution, actor(key), changes)))}
 
     return app

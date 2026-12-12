@@ -3,9 +3,10 @@ each parse_* returns (result, errors) where errors are shown on the form."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from . import fields
 from .config import Config
 from .db import Incident
 
@@ -67,33 +68,63 @@ def pick_type(config: Config, text: str) -> str | None:
     return config.default_incident_type
 
 
-def build_declare(config: Config, *, type_slug: str | None, next_update_default: datetime) -> dict:
-    middle = config.severities[len(config.severities) // 2].slug
+def _dispatching(block: dict, on: bool) -> dict:
+    """Make a select re-render the form when it changes (for conditional custom fields)."""
+    if on:
+        block["dispatch_action"] = True
+    return block
+
+
+def _field_blocks(config: Config, form: str, type_slug, severity_slug, prefill: dict,
+                  answers: dict | None = None) -> list[dict]:
+    """prefill: values to show in the inputs. answers: values that decide which
+    fields show (the answers on the open form, when redrawing it)."""
+    defs = fields.fields_for(config.custom_fields, form, type_slug, severity_slug,
+                             prefill if answers is None else answers)
+    redraw = fields.controllers(config.custom_fields)
+    return [fields.input_block(f, form, prefill.get(f.slug), redraws=f.slug in redraw) for f in defs]
+
+
+def build_declare(config: Config, *, type_slug: str | None, next_update_default: datetime,
+                  severity_slug: str | None = None, answers: dict | None = None) -> dict:
+    severity_slug = severity_slug or config.severities[len(config.severities) // 2].slug
+    live = config.has_conditional_fields
     return _modal(DECLARE, "Declare an incident", "Declare", [
         _input(B_NAME, "Incident name", _text(max_length=100)),
         _input(B_SUMMARY, "Summary", _text(multiline=True)),
-        _input(B_TYPE, "Incident type", _select(config.incident_types, type_slug)),
-        _input(B_SEVERITY, "Severity", _select(config.severities, middle)),
+        _dispatching(_input(B_TYPE, "Incident type", _select(config.incident_types, type_slug)), live),
+        _dispatching(_input(B_SEVERITY, "Severity", _select(config.severities, severity_slug)), live),
         _input(B_CURRENT, "Current status", _text(multiline=True), hint="One point per line."),
         _input(B_NEXT, "Next steps", _text(multiline=True), hint="One point per line."),
         _input(B_UPDATE, "Next update", _when(next_update_default)),
+        *_field_blocks(config, "declare", type_slug, severity_slug, {}, answers or {}),
     ])
 
 
-def build_update(config: Config, inc: Incident, *, next_update_default: datetime) -> dict:
+def build_update(config: Config, inc: Incident, *, next_update_default: datetime,
+                 severity_slug: str | None = None, answers: dict | None = None) -> dict:
+    severity_slug = severity_slug or inc.severity_slug
     return _modal(UPDATE, "Post an update", "Post update", [
         _input(B_STATUS, "Status", _select(config.statuses, inc.status_slug)),
-        _input(B_SEVERITY, "Severity", _select(config.severities, inc.severity_slug)),
+        _dispatching(_input(B_SEVERITY, "Severity", _select(config.severities, severity_slug)),
+                     config.has_conditional_fields),
         _input(B_CURRENT, "Current status", _text(multiline=True, initial=inc.current_status), hint="One point per line."),
         _input(B_NEXT, "Next steps", _text(multiline=True, initial=inc.next_steps), hint="One point per line."),
         _input(B_UPDATE, "Next update", _when(next_update_default)),
+        *_field_blocks(config, "update", inc.type_slug, severity_slug, inc.custom_fields or {}, answers),
     ], metadata=str(inc.id))
 
 
-def build_resolve(inc: Incident) -> dict:
+def build_resolve(config: Config, inc: Incident, *, answers: dict | None = None) -> dict:
     return _modal(RESOLVE, "Resolve incident", "Resolve", [
         _input(B_RESOLUTION, "What fixed it?", _text(multiline=True)),
+        *_field_blocks(config, "resolve", inc.type_slug, inc.severity_slug, inc.custom_fields or {}, answers),
     ], metadata=str(inc.id))
+
+
+def selected(values: dict, block_id: str) -> str | None:
+    """The option currently chosen in a select on a form (used when re-rendering)."""
+    return _Values(values).choice(block_id)
 
 
 def _user_picker(initial: str | None) -> dict:
@@ -145,6 +176,7 @@ class Declaration:
     current_status: str
     next_steps: str
     next_update: datetime
+    custom_fields: dict = field(default_factory=dict)  # final values
 
 
 @dataclass(frozen=True)
@@ -154,6 +186,7 @@ class Update:
     current_status: str
     next_steps: str
     next_update: datetime
+    custom_fields: dict = field(default_factory=dict)  # changes: slug -> value, None clears
 
 
 class _Values:
@@ -195,22 +228,36 @@ def parse_declare(values: dict, config: Config, now: datetime) -> tuple[Declarat
     _check_choice(errors, B_SEVERITY, v.choice(B_SEVERITY), config.severities, "severity")
     when = v.when(B_UPDATE)
     _check_when(errors, when, now)
+    custom = {}
+    if B_TYPE not in errors and B_SEVERITY not in errors:
+        changes, field_errors = fields.validate_slack(config.custom_fields, "declare", v.choice(B_TYPE),
+                                                      v.choice(B_SEVERITY), values)
+        custom = fields.apply({}, changes)
+        errors.update(field_errors)
     if errors:
         return None, errors
     return Declaration(name, v.text(B_SUMMARY), v.choice(B_TYPE), v.choice(B_SEVERITY),
-                       v.text(B_CURRENT), v.text(B_NEXT), when), {}
+                       v.text(B_CURRENT), v.text(B_NEXT), when, custom), {}
 
 
-def parse_update(values: dict, config: Config, now: datetime) -> tuple[Update | None, dict]:
+def parse_update(values: dict, config: Config, now: datetime, inc: Incident) -> tuple[Update | None, dict]:
     v, errors = _Values(values), {}
     _check_choice(errors, B_STATUS, v.choice(B_STATUS), config.statuses, "status")
     _check_choice(errors, B_SEVERITY, v.choice(B_SEVERITY), config.severities, "severity")
     when = v.when(B_UPDATE)
     _check_when(errors, when, now)
+    changes = {}
+    if B_SEVERITY not in errors:
+        changes, field_errors = fields.validate_slack(config.custom_fields, "update", inc.type_slug,
+                                                      v.choice(B_SEVERITY), values, inc.custom_fields)
+        errors.update(field_errors)
     if errors:
         return None, errors
-    return Update(v.choice(B_STATUS), v.choice(B_SEVERITY), v.text(B_CURRENT), v.text(B_NEXT), when), {}
+    return Update(v.choice(B_STATUS), v.choice(B_SEVERITY), v.text(B_CURRENT), v.text(B_NEXT), when, changes), {}
 
 
-def parse_resolve(values: dict) -> str:
-    return _Values(values).text(B_RESOLUTION)
+def parse_resolve(values: dict, config: Config, inc: Incident) -> tuple[str, dict, dict]:
+    """(resolution, custom field changes, errors)."""
+    changes, errors = fields.validate_slack(config.custom_fields, "resolve", inc.type_slug, inc.severity_slug,
+                                            values, inc.custom_fields)
+    return _Values(values).text(B_RESOLUTION), changes, errors

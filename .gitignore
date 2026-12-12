@@ -3,5 +3,6 @@
 __pycache__/
 *.db
 *.db.bak*
+*.bak
 *.log
 firstresponder.yaml

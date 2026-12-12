@@ -18,10 +18,11 @@ SEVERITY_CHANGED = "incident.severity_changed"
 LEAD_CHANGED = "incident.lead_changed"
 ROLES_CHANGED = "incident.roles_changed"
 NOTE_ADDED = "incident.note_added"
+CUSTOM_FIELD_CHANGED = "incident.custom_field_changed"
 RESOLVED = "incident.resolved"
 
 EVENT_TYPES = (DECLARED, CHANNEL_CREATED, UPDATED, STATUS_CHANGED, SEVERITY_CHANGED, LEAD_CHANGED,
-               ROLES_CHANGED, NOTE_ADDED, RESOLVED)
+               ROLES_CHANGED, NOTE_ADDED, CUSTOM_FIELD_CHANGED, RESOLVED)
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -45,6 +46,7 @@ def incident_dict(inc, config, roles: dict[str, str] | None = None) -> dict:
         "lead": inc.lead_id,
         "declared_by": inc.declared_by,
         "roles": dict(roles or {}),
+        "custom_fields": dict(inc.custom_fields or {}),
         "current_status": inc.current_status,
         "next_steps": inc.next_steps,
         "next_update_at": _iso(inc.next_update_at),
