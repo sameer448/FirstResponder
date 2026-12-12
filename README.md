@@ -279,9 +279,12 @@ web:
 - **Other providers:** register a web application with the same redirect URL
   and the scopes `openid email profile`.
 
-FirstResponder uses the authorization code flow with PKCE, state and nonce,
-accepts only verified email addresses, and creates the account on first
-sign-in.
+FirstResponder uses the authorization code flow with PKCE, state and nonce.
+It verifies the ID token's signature with the keys the provider publishes
+(`jwks_uri`), using an asymmetric algorithm the provider advertises (unsigned
+and HMAC-signed tokens are refused), and checks the issuer, audience, expiry
+and nonce. It accepts only verified email addresses, and creates the account
+on first sign-in.
 
 ### Private incidents
 
