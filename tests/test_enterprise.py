@@ -64,10 +64,20 @@ class FakeHttp:
         return self._answer("POST", url, kw)
 
 
-def id_token(claims: dict) -> str:
-    def enc(obj):
-        return base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b"=").decode()
-    return f"{enc({'alg': 'RS256'})}.{enc(claims)}.signature"
+from cryptography.hazmat.primitives.asymmetric import rsa  # noqa: E402
+import jwt as pyjwt  # noqa: E402
+
+SIGNING_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+OTHER_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+def jwk(private_key, kid: str) -> dict:
+    key = json.loads(pyjwt.algorithms.RSAAlgorithm.to_jwk(private_key.public_key()))
+    return {**key, "kid": kid, "use": "sig", "alg": "RS256"}
+
+
+def id_token(claims: dict, key=SIGNING_KEY, kid: str = "k1", alg: str = "RS256") -> str:
+    return pyjwt.encode(claims, key, algorithm=alg, headers={"kid": kid})
 
 
 class FakeIdp(FakeHttp):
@@ -78,9 +88,13 @@ class FakeIdp(FakeHttp):
         self.clock = clock
         self.claims = {}
         self.nonce = None
+        self.sign = lambda claims: id_token(claims)      # tests replace this to forge tokens
         self.routes[("GET", f"{ISSUER}/.well-known/openid-configuration")] = Resp(200, {
             "issuer": ISSUER, "authorization_endpoint": f"{ISSUER}/authorize", "token_endpoint": f"{ISSUER}/token",
-            "userinfo_endpoint": f"{ISSUER}/userinfo"})
+            "userinfo_endpoint": f"{ISSUER}/userinfo", "jwks_uri": f"{ISSUER}/jwks",
+            "id_token_signing_alg_values_supported": ["RS256"]})
+        self.keys = [jwk(SIGNING_KEY, "k1")]
+        self.routes[("GET", f"{ISSUER}/jwks")] = lambda kw: Resp(200, {"keys": list(self.keys)})
         self.routes[("POST", f"{ISSUER}/token")] = self._token
 
     def _token(self, kw):
@@ -88,7 +102,7 @@ class FakeIdp(FakeHttp):
                 "email_verified": True, "name": "Sam", "exp": self.clock().timestamp() + 300,
                 "iat": self.clock().timestamp(), "nonce": self.nonce}
         base.update(self.claims)
-        return Resp(200, {"access_token": "at", "id_token": id_token({k: v for k, v in base.items() if v is not None})})
+        return Resp(200, {"access_token": "at", "id_token": self.sign({k: v for k, v in base.items() if v is not None})})
 
 
 # ---- config ------------------------------------------------------------------------------------
@@ -438,11 +452,52 @@ class OidcUnitTest(unittest.TestCase):
         identity, target = self.client.finish(code="c", state=state, cookie_state=state)
         self.assertEqual((identity.email, identity.subject, target), ("sam@example.com", f"{ISSUER}|abc123",
                                                                       "/incidents/1"))
-        sent = self.idp.calls[-1][2]["data"]
+        sent = [c for c in self.idp.calls if c[0] == "POST"][-1][2]["data"]
         self.assertEqual((sent["client_secret"], sent["grant_type"]), ("s3cret", "authorization_code"))
         self.assertTrue(sent["code_verifier"])
         with self.assertRaises(SsoError):  # a state is used once
             self.client.finish(code="c", state=state, cookie_state=state)
+
+    def refused(self, message: str):
+        _, state = self.begin()
+        with self.assertRaisesRegex(SsoError, message):
+            self.client.finish(code="c", state=state, cookie_state=state)
+
+    def test_signatures_are_verified_with_the_published_keys(self):
+        forged = {
+            "signature's not valid|signature is not valid": lambda c: id_token(c, key=OTHER_KEY),   # right kid, wrong key
+            "does not publish": lambda c: id_token(c, kid="k9"),                                    # unknown key
+            "algorithm FirstResponder accepts": lambda c: pyjwt.encode(c, None, algorithm="none"),  # unsigned
+            "algorithm FirstResponder accepts ": lambda c: pyjwt.encode(c, "s3cret" * 6, algorithm="HS256"),
+            "unreadable": lambda c: "not.a-token",
+        }
+        for message, sign in forged.items():
+            with self.subTest(message):
+                self.idp.sign = sign
+                self.refused(message.strip())
+
+    def test_key_rotation_refetches_the_keys_once(self):
+        _, state = self.begin()
+        self.client.finish(code="c", state=state, cookie_state=state)      # caches k1
+        self.idp.keys = [jwk(OTHER_KEY, "k2")]                              # the provider rotates
+        self.idp.sign = lambda c: id_token(c, key=OTHER_KEY, kid="k2")
+        _, state = self.begin()
+        identity, _ = self.client.finish(code="c", state=state, cookie_state=state)
+        self.assertEqual(identity.email, "sam@example.com")
+        fetches = [c for c in self.idp.calls if c[1].endswith("/jwks")]
+        self.idp.sign = lambda c: id_token(c, kid="k3")                     # unknown again: no new fetch yet
+        self.refused("does not publish")
+        self.assertEqual(len([c for c in self.idp.calls if c[1].endswith("/jwks")]), len(fetches))
+
+    def test_not_before_and_missing_keys(self):
+        self.idp.claims = {"nbf": NOW.timestamp() + 600}
+        self.refused("not valid yet")
+        self.idp.claims = {}
+        meta = self.idp.routes[("GET", f"{ISSUER}/.well-known/openid-configuration")]._body
+        meta.pop("jwks_uri")
+        self.client._metadata = None
+        with self.assertRaisesRegex(SsoError, "publishes no signing keys"):
+            self.client.start("/")
 
     def test_everything_that_must_be_refused(self):
         cases = [

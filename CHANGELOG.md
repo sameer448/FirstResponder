@@ -19,6 +19,12 @@ migrations); back up the database before upgrading.
   need `allow_private_network: true` on the connection or webhook. Proxy
   settings in the environment are ignored.
 
+- **Single sign-on verifies ID token signatures** with the provider's
+  published keys (JWKS, cached and refetched on key rotation). Only
+  asymmetric algorithms the provider advertises are accepted; unsigned and
+  HMAC tokens are refused. The not-before time (`nbf`) is also checked. New
+  dependency: `PyJWT[crypto]`.
+
 **Upgrading:** an `http.request` step with `headers_from_env` now needs a
 `connection`. A webhook to `http://localhost` or another internal address
 needs `allow_private_network: true`. FirstResponder refuses to start, and
