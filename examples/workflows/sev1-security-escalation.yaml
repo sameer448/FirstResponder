@@ -1,0 +1,21 @@
+# Escalate high-severity security incidents as soon as they are declared,
+# or when an existing incident is raised to SEV1.
+id: sev1-security-escalation
+name: Escalate SEV1 security incidents
+triggers: [incident.declared, incident.severity_changed]
+when:
+  match: all
+  rules:
+    - {field: incident.type, is: security}
+    - {field: incident.severity, is: sev1}
+steps:
+  - action: slack.invite
+    users: [U0000CISO1]            # replace with your CISO / IR manager Slack IDs
+    groups: [secops-leads]         # Slack user groups need a paid Slack plan
+  - action: slack.post_message
+    text: >-
+      :rotating_light: *SEV1 security incident.* {{ incident.lead | mention }} is leading.
+      Leadership has been added to this channel. Post updates at least every 30 minutes.
+  - action: slack.dm
+    users: [U0000CISO1]
+    text: "{{ incident.identifier }} ({{ incident.name }}) is SEV1. Channel: {{ incident.slack_channel.id | channel }}"

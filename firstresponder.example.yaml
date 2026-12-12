@@ -90,6 +90,10 @@ custom_fields:
     forms: [resolve]
     required: true
 
+# Folder of workflow YAML files, relative to this file (see README "Workflows"
+# and examples/workflows/).
+workflows_dir: workflows
+
 # REST API (see README). Keep host 127.0.0.1 unless a reverse proxy with TLS sits in front.
 api:
   enabled: false

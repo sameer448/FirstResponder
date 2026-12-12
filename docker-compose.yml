@@ -6,6 +6,7 @@ services:
       DATABASE_URL: postgresql+psycopg://firstresponder:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db/firstresponder
     volumes:
       - ./firstresponder.yaml:/config/firstresponder.yaml:ro
+      - ./workflows:/config/workflows:ro
     depends_on:
       db:
         condition: service_healthy

@@ -30,6 +30,7 @@ Apache-2.0 licensed.
 | `/ir note <text>` | incident channel | Adds a note to the timeline. |
 | `/ir timeline` | incident channel | Shows the timeline (only you see it). |
 | `/ir resolve` | incident channel | Resolves the incident, records the resolution and duration, cancels the reminder. |
+| `/ir run [workflow]` | incident channel | Lists the manual workflows, or runs one on this incident. |
 | `/ir help` | anywhere | Lists the commands. |
 
 The pinned message at the top of every incident channel has buttons for
@@ -139,6 +140,112 @@ custom_fields:
 Option text is stored as typed, so renaming an option does not change
 incidents that already have the old text.
 
+## Workflows
+
+Workflows automate the response: *when this happens, and these conditions
+hold, do these steps.* Each workflow is a YAML file in the `workflows/`
+folder next to `firstresponder.yaml` (change it with `workflows_dir`).
+Copy one from [`examples/workflows/`](examples/workflows) to start.
+
+```yaml
+id: sev1-security-escalation            # unique: lowercase letters, numbers, hyphens
+name: Escalate SEV1 security incidents
+enabled: true                           # default true
+once_per_incident: false                # true: at most once per incident
+triggers: [incident.declared, incident.severity_changed]
+when:
+  match: all                            # all | any | none
+  rules:
+    - {field: incident.type, is: security}
+    - {field: incident.severity, is: sev1}
+    - {field: incident.custom_fields.affected_systems, contains_any: [Customer data]}
+steps:
+  - action: slack.invite
+    users: [U0123CISO]
+  - action: slack.post_message
+    text: ":rotating_light: SEV1. {{ incident.lead | mention }} is leading."
+  - action: http.request
+    url: https://pager.example.com/v1/events
+    headers_from_env: {Authorization: PAGER_TOKEN}
+    json: {summary: "{{ incident.identifier }} {{ incident.name }}"}
+    continue_on_error: true
+```
+
+**Triggers.** Any event type (see *Events and webhooks* below), or `manual`
+for workflows people run with `/ir run <id>` in the incident channel.
+`/ir run` on its own lists them. `incident.declared` fires once the channel,
+invites, bridge and kickoff message are in place.
+
+**Conditions.** `field` is a path into the incident or the event, for example:
+
+- `incident.type`, `incident.severity`, `incident.status` (compared by slug)
+- `incident.custom_fields.<slug>`
+- `incident.lead`
+- `event.data.from` and `event.data.to` (on `*_changed` events)
+- `event.data.field` (on `incident.custom_field_changed`)
+
+| Operator | Meaning |
+|---|---|
+| `is`, `is_not` | Equals the value, or one of a list of values |
+| `contains_any`, `contains_all`, `contains_none` | For lists, e.g. multiple-choice fields |
+| `is_set` | `true` if it has a value, `false` if empty |
+| `gt`, `gte`, `lt`, `lte` | Number comparisons |
+
+**Actions.**
+
+| Action | Settings |
+|---|---|
+| `slack.post_message` | `text`; `channel` (default `incident`, or a channel ID) |
+| `slack.dm` | `users` (Slack IDs or emails), `text` |
+| `slack.invite` | `users` and/or `groups`: add people to the incident channel |
+| `slack.add_bookmark` | `title`, `url` |
+| `incident.add_note` | `text`: add a timeline note |
+| `incident.set_field` | `field` (custom field slug), `value` |
+| `incident.assign_role` | `role` (`lead` or a role slug), `user` |
+| `http.request` | `url`; `method` (default POST), `json` or `body`, `headers`, `headers_from_env`, `timeout` (seconds) |
+
+Every step can have a `name` and `continue_on_error: true`. Otherwise the
+first failing step stops the run.
+
+**Templates.** Text settings can include `{{ ... }}`. The variables are
+`incident` (the same fields as the API), `event` (`type`, `actor`, `data`)
+and `workflow` (`id`, `name`). Filters:
+
+- `mention` turns a user ID into an @mention, and `mentions` does the same for a list.
+- `channel` links a channel.
+- `date` shows a time in each reader's own time zone.
+- Jinja's built-in filters also work, such as `join` and `default`.
+
+In Slack messages, every inserted value is escaped, so an incident name can
+never become an `@channel` ping or a disguised link. Templates run in
+Jinja's sandbox.
+
+**Secrets.** Never put a secret in a workflow file. `headers_from_env` reads
+a header's value from an environment variable, which you set in `.env`.
+`http.request` only calls `https://` URLs (plain `http` is allowed for
+localhost) and never follows redirects.
+
+**Safety.** Anything a workflow does is attributed to `workflow:<id>` on the
+timeline. Events caused by a workflow never trigger workflows, so workflows
+cannot set each other off in a loop.
+
+**Checking and testing.**
+
+```
+python -m firstresponder workflows check                     # validate every file and list them
+python -m firstresponder workflows dry-run sev1-security-escalation --incident 4
+```
+
+FirstResponder checks every workflow at startup and refuses to start if one
+is wrong. The error names the file, the workflow and the step.
+
+`dry-run` shows whether each rule holds and every step with its templates
+filled in, without doing anything.
+
+Each run is recorded with a log of its steps. List the runs with
+`GET /api/v1/workflow_runs?incident_id=4`. A run's status is `succeeded`,
+`partial` (a step marked `continue_on_error` failed) or `failed`.
+
 ## REST API
 
 Turn it on in `firstresponder.yaml` (`api: {enabled: true}`), restart, and create a key:
@@ -160,6 +267,8 @@ Keys are shown once and stored only as a hash. Send them as
 | `GET /api/v1/incidents/{id}` | read | One incident |
 | `GET /api/v1/incidents/{id}/timeline` | read | Its timeline |
 | `GET /api/v1/events?after=&incident_id=` | read | The event log, for polling consumers |
+| `GET /api/v1/workflows` | read | Loaded workflows |
+| `GET /api/v1/workflow_runs?incident_id=&workflow_id=` | read | Workflow runs with their step logs |
 | `POST /api/v1/incidents` | write | Declare (needs `lead`, a Slack user ID). The channel is set up exactly as from Slack |
 | `POST /api/v1/incidents/{id}/updates` | write | Post an update; fields you leave out keep their values |
 | `POST /api/v1/incidents/{id}/notes` | write | Add a timeline note |
@@ -227,7 +336,8 @@ Copy `.env.example` to `.env`, add `POSTGRES_PASSWORD`, then run
 - [x] Updates, roles, notes, timeline, resolve; buttons on the pinned message
 - [x] Phase 1: event log, signed webhooks, REST API with keys, database migrations
 - [x] Phase 2: custom fields and forms (10 field types, required and conditional fields)
-- [ ] Phase 3: workflows as YAML (triggers, conditions, actions)
+- [x] Phase 3: workflows as YAML (triggers, conditions, 8 actions, templates, run log, dry-run)
+- [ ] Next: action items and follow-ups, retrospectives, scheduled workflows (e.g. every 30 minutes while open), Jira / PagerDuty / email actions, metrics
 - [ ] Workflow rules (on declare or severity change: page, post, create a ticket)
 - [ ] Postmortem draft from the timeline, follow-up action items
 - [ ] Web dashboard, metrics (time to resolve), REST API and webhooks

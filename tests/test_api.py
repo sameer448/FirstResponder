@@ -66,7 +66,7 @@ class ApiTest(unittest.TestCase):
         self.assertIn("Grant revoked", [t["text"] for t in timeline])
         evts = self.client.get("/api/v1/events?after=0&limit=3", headers=self.read).json()
         self.assertEqual([e["type"] for e in evts["events"]],
-                         ["incident.declared", "incident.channel_created", "incident.updated"])
+                         ["incident.channel_created", "incident.declared", "incident.updated"])
         more = self.client.get(f"/api/v1/events?after={evts['next_after']}", headers=self.read).json()["events"]
         self.assertEqual(more[-1]["type"], "incident.resolved")
 

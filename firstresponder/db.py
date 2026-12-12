@@ -51,7 +51,7 @@ class TimelineEvent(Base):
     incident_id: Mapped[int] = mapped_column(ForeignKey("incidents.id"), index=True)
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     kind: Mapped[str] = mapped_column(String(32))
-    actor: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    actor: Mapped[str | None] = mapped_column(String(64), nullable=True)
     text: Mapped[str] = mapped_column(Text)
 
 
@@ -88,6 +88,23 @@ class WebhookDelivery(Base):
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     last_error: Mapped[str] = mapped_column(Text, default="")
+
+
+class WorkflowRun(Base):
+    """One run of a workflow whose trigger and conditions matched, with a log of its steps."""
+
+    __tablename__ = "workflow_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    workflow_id: Mapped[str] = mapped_column(String(64), index=True)
+    trigger: Mapped[str] = mapped_column(String(64))
+    event_id: Mapped[int | None] = mapped_column(ForeignKey("events.id"), nullable=True)
+    incident_id: Mapped[int | None] = mapped_column(ForeignKey("incidents.id"), index=True, nullable=True)
+    actor: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    status: Mapped[str] = mapped_column(String(16))  # running | succeeded | failed
+    steps: Mapped[list] = mapped_column(JSON, default=list)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class ApiKey(Base):
@@ -252,6 +269,35 @@ class Repository:
             query = query.where(WebhookDelivery.event_id == event_id)
         with self._session() as s:
             return list(s.scalars(query).all())
+
+    # ---- workflow runs --------------------------------------------------------
+
+    def start_run(self, *, workflow_id: str, trigger: str, event_id: int | None, incident_id: int | None,
+                  actor: str | None, at: datetime) -> int:
+        with self._session.begin() as s:
+            run = WorkflowRun(workflow_id=workflow_id, trigger=trigger, event_id=event_id, incident_id=incident_id,
+                              actor=actor, status="running", steps=[], started_at=at)
+            s.add(run)
+            s.flush()
+            return run.id
+
+    def finish_run(self, run_id: int, *, status: str, steps: list, at: datetime) -> None:
+        with self._session.begin() as s:
+            run = s.get(WorkflowRun, run_id)
+            run.status, run.steps, run.finished_at = status, steps, at
+
+    def runs(self, *, incident_id: int | None = None, workflow_id: str | None = None,
+             limit: int = 50) -> list[WorkflowRun]:
+        query = select(WorkflowRun).order_by(WorkflowRun.id.desc()).limit(limit)
+        if incident_id is not None:
+            query = query.where(WorkflowRun.incident_id == incident_id)
+        if workflow_id is not None:
+            query = query.where(WorkflowRun.workflow_id == workflow_id)
+        with self._session() as s:
+            rows = list(s.scalars(query).all())
+        for r in rows:
+            r.started_at, r.finished_at = _utc(r.started_at), _utc(r.finished_at)
+        return rows
 
     # ---- API keys ---------------------------------------------------------------
 

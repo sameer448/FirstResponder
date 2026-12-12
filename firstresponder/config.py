@@ -112,6 +112,7 @@ class Config:
     webhooks: tuple[WebhookTarget, ...] = ()
     api: ApiSettings = field(default_factory=ApiSettings)
     custom_fields: tuple = ()  # tuple[fields.FieldDef, ...]
+    workflows_dir: str = "workflows"  # relative to this config file
 
     def custom_field(self, slug: str):
         return next((f for f in self.custom_fields if f.slug == slug), None)
@@ -142,7 +143,7 @@ class Config:
 _TOP_KEYS = {
     "slash_command", "identifier_prefix", "channel", "announce_channel", "severities", "statuses", "roles",
     "incident_types", "default_incident_type", "default_next_update_minutes", "reminder_minutes_before",
-    "pin_kickoff_message", "zoom", "default_bookmarks", "webhooks", "api", "custom_fields",
+    "pin_kickoff_message", "zoom", "default_bookmarks", "webhooks", "api", "custom_fields", "workflows_dir",
 }
 _FIELD_KEYS = {"slug", "name", "type", "forms", "required", "options", "description", "show_when",
                "show_on_pinned_message"}
@@ -459,6 +460,7 @@ def parse_config(data) -> Config:
         webhooks=_webhooks(data.get("webhooks")),
         api=_api(data.get("api")),
         custom_fields=_custom_fields(data.get("custom_fields"), types, severities),
+        workflows_dir=str(data.get("workflows_dir") or "workflows"),
     )
 
 

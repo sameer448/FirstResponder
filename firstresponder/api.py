@@ -65,7 +65,7 @@ def _aware(value: datetime) -> datetime:
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
-def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None = None) -> FastAPI:
+def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None = None, engine=None) -> FastAPI:
     config, repo = service.config, service.repo
     clock = clock or (lambda: datetime.now(timezone.utc))
     app = FastAPI(title="FirstResponder API", version=__version__)
@@ -161,6 +161,25 @@ def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None
                     key=Depends(reader)):
         rows = repo.events_after(after, limit, incident_id)
         return {"events": [payload_from_stored(e) for e in rows], "next_after": rows[-1].id if rows else after}
+
+    @app.get("/api/v1/workflows")
+    def list_workflows(key=Depends(reader)):
+        return {"workflows": [
+            {"id": w.id, "name": w.name, "description": w.description or None, "enabled": w.enabled,
+             "triggers": list(w.triggers), "steps": [s.action for s in w.steps], "source": w.source}
+            for w in (engine.workflows if engine else ())
+        ]}
+
+    @app.get("/api/v1/workflow_runs")
+    def list_runs(incident_id: int | None = None, workflow_id: str | None = None,
+                  limit: int = Query(50, ge=1, le=200), key=Depends(reader)):
+        rows = repo.runs(incident_id=incident_id, workflow_id=workflow_id, limit=limit)
+        return {"runs": [
+            {"id": r.id, "workflow_id": r.workflow_id, "trigger": r.trigger, "event_id": r.event_id,
+             "incident_id": r.incident_id, "triggered_by": r.actor, "status": r.status, "steps": r.steps,
+             "started_at": r.started_at.isoformat(), "finished_at": r.finished_at.isoformat() if r.finished_at else None}
+            for r in rows
+        ]}
 
     @app.post("/api/v1/incidents", status_code=201)
     def declare(body: DeclareIn, key=Depends(writer)):

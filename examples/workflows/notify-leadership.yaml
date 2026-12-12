@@ -1,0 +1,12 @@
+# Run by hand from the incident channel: /ir run notify-leadership
+id: notify-leadership
+name: Notify leadership
+triggers: [manual]
+steps:
+  - action: slack.dm
+    users: [U0000CISO1, U0000CTO01]   # replace with real Slack IDs
+    text: >-
+      FYI from {{ event.actor | mention }}: {{ incident.identifier }} {{ incident.name }}
+      ({{ incident.severity.name }}, {{ incident.status.name }}). Channel: {{ incident.slack_channel.id | channel }}
+  - action: incident.add_note
+    text: Leadership notified.

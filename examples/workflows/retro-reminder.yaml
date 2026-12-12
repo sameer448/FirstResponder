@@ -1,0 +1,12 @@
+# Remind the lead to schedule a retrospective when an incident is resolved.
+id: retro-reminder
+name: Retrospective reminder
+triggers: [incident.resolved]
+when:
+  rules:
+    - {field: incident.severity, is: [sev1, sev2]}
+steps:
+  - action: slack.post_message
+    text: >-
+      :memo: {{ incident.lead | mention }} please schedule a retrospective for {{ incident.identifier }}
+      within 5 business days. Root cause recorded: {{ incident.custom_fields.root_cause }}
