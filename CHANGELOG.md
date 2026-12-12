@@ -1,0 +1,142 @@
+# Changelog
+
+Each version upgrades its database on its own at start-up (Alembic
+migrations); back up the database before upgrading.
+
+## 0.11.0 (2026-12-13)
+
+### Ready on install
+- **`python -m firstresponder setup`**, a guided first run:
+  - a link that creates the Slack app with the manifest filled in;
+  - checks of both tokens and their permissions with Slack;
+  - the general or security starter, your time zone and default invitees;
+  - writes `firstresponder.yaml`, `workflows/` and `.env` without
+    overwriting existing files;
+  - creates the first web UI admin, and sends a welcome message in Slack.
+
+  `--yes` runs it without questions.
+- **`python -m firstresponder doctor`** checks the settings, workflows,
+  required secrets, Slack tokens and permissions, the database and the web
+  UI accounts, and says how to fix each problem.
+- **Starter packs** that work as installed: **general** (outage, security,
+  data, other) and **security**. The security pack adds phishing, compromised
+  account, ransomware, data breach, a Legal role, breach-assessment and
+  materiality forms, and escalation of material incidents to Legal. Each
+  pack includes runbooks and Slack-only workflows, and PagerDuty paging ships
+  switched off with instructions.
+- **No settings yet:** FirstResponder starts from the general starter, and
+  missing Slack tokens point to `setup`.
+- **The web UI is on** in the starter settings.
+- **Practice incidents:** `/ir drill` (or `"drill": true` in the API).
+  - Only the declarer is invited; there is no bridge and no announcement.
+  - Workflow steps that reach outside Slack (PagerDuty, Opsgenie, Jira,
+    Linear, `http.request`) are skipped.
+  - The incident is marked PRACTICE and left out of the metrics.
+  - Webhooks and the API carry `"drill": true`.
+
+### Reliable workflow runs
+- **Runs are queued in the database** in the same transaction that marks the
+  event handled. Worker threads execute them, and a restart resumes a run at
+  the step where it stopped, without repeating finished steps. Events stored
+  just before a crash (under 6 hours old) are picked up again.
+- **Temporary failures are retried** with backoff (about 10 s, 1 min, 5 min,
+  or `Retry-After`).
+  - Rate limits are retried for any action.
+  - Server errors and timeouts are retried only for actions that are safe to
+    repeat: PagerDuty, Opsgenie, invites, set field, assign role, attach
+    runbook, and `http.request` with `safe_to_repeat: true`.
+  - New step option `retries: 0-5` (default 2).
+- **A step cut off mid-way** that is not safe to repeat stops the run as
+  **needs attention**. Responders choose retry, skip or stop under Workflow
+  runs, or through `POST /api/v1/workflow_runs/{id}/resolve`.
+- **`once_per_incident`** holds even when two events arrive at once.
+- **Runs keep the workflow** as it was when they were queued.
+- **New endpoint** `GET /api/v1/workflow_runs/{id}`. Runs also show
+  `next_step` and `next_attempt_at`.
+
+### Docker
+- **`docker-compose.yml` uses SQLite** in a volume and needs no edits.
+  Postgres is in `docker-compose.postgres.yml`.
+- **`.env` is read from next to the settings file** (`config/.env`), as well
+  as from the current folder.
+- **New `.dockerignore`**, which keeps secrets and data out of builds.
+
+### Migrations
+- **`0010`:** durable runs. Existing events are marked handled. Runs that
+  were `running` become `interrupted` and are not run again.
+- **`0011`:** `incidents.is_drill`.
+
+### Upgrading a Docker install that used Postgres (0.10 and earlier)
+The default compose file no longer starts Postgres. To keep your data:
+
+1. Create `config/postgres.env` with `POSTGRES_PASSWORD=<your current password>`.
+2. Add `DATABASE_URL=postgresql+psycopg://firstresponder:<password>@db/firstresponder`
+   to the `.env` next to `docker-compose.yml`.
+3. Add `COMPOSE_FILE=docker-compose.yml:docker-compose.postgres.yml` to that
+   same `.env`, so every `docker compose` command, and the config-as-code
+   deploy script, includes Postgres.
+4. Run `docker compose up -d`, then `docker compose exec firstresponder python -m firstresponder doctor`.
+
+## 0.10.0 (2026-12-07)
+- **Metrics page**, with a CSV and API export:
+  - incidents declared;
+  - median and 90th-percentile time to resolve, and time to first update;
+  - how often updates were overdue;
+  - follow-ups done and past due, and retrospectives completed;
+  - weekly or monthly charts, and tables by severity, type and runbook.
+- **Runbooks:** checklists whose steps become assigned, due follow-up tasks.
+  They can attach automatically by type or severity, or through
+  `/ir runbook`, the web UI, the API or a workflow step.
+- **New workflow actions:** `opsgenie.alert` and `linear.create_issue`.
+- **Fixed:** CSV exports wrote `'` into empty cells.
+
+## 0.9.0 (2026-12-07)
+- **`managed_by: git`** makes the web settings read-only, so changes go
+  through pull requests.
+- **Config-as-code pipelines:**
+  - GitHub Actions and GitLab CI that validate, run workflow tests and post
+    an impact comment on each pull request;
+  - deploys over SSH or to AWS ECS (Fargate) with OIDC, staging first;
+  - a materiality escalation example.
+
+## 0.8.0 (2026-12-04)
+- **Custom forms,** filled in at any stage, requested from a person with a
+  due time, or laid out with sections.
+- **Workflow testing:** strict template checks, scenario tests
+  (`workflows test`), and an impact report for pull requests
+  (`workflows impact`).
+
+## 0.7.0 (2026-12-04)
+- **Retrospectives** run in the incident channel.
+- **Optional AI assistance:** catch-ups and retrospective summaries, with
+  data redacted before sending and drafts only.
+- **Config-as-code guide** and CI/CD starter files.
+
+## 0.6.0 (2026-12-03)
+- Single sign-on (OIDC).
+- Audit log.
+- Private incidents.
+- Alert intake from monitoring tools.
+- PagerDuty and Jira actions.
+- Scheduled workflows, and escalation of overdue updates.
+- Web UI refresh.
+
+## 0.5.0 (2026-12-02)
+- Web UI: dashboard, incidents, tasks, retrospective drafts, a settings
+  editor and users.
+- Follow-up tasks.
+- Redesigned Slack messages.
+
+## 0.4.0 (2026-12-02)
+- Workflows as YAML: triggers, conditions, actions, templates, a run log and
+  dry runs.
+
+## 0.3.0 (2026-12-02)
+- Custom fields and conditional forms.
+
+## 0.2.0 (2026-12-02)
+- Slack-native incident management:
+  - declare an incident with a private channel and invites by type;
+  - bookmarks, a Zoom bridge and a pinned kickoff message;
+  - updates and reminders, roles, notes, a timeline and resolve;
+  - an event log, signed webhooks and a REST API.

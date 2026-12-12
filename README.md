@@ -22,6 +22,16 @@ fields and workflows.
 
 Apache-2.0 licensed.
 
+## Documentation
+
+| Document | For |
+|---|---|
+| This README | Installing, using and configuring FirstResponder |
+| [CHANGELOG.md](CHANGELOG.md) | What changed in each version, and upgrade notes |
+| [docs/config-as-code.md](docs/config-as-code.md) | Managing settings and workflows in git, with CI/CD |
+| [docs/architecture.md](docs/architecture.md) | How it works inside, for people changing the code |
+| [docs/implementation-review.md](docs/implementation-review.md) | What is verified, and the open points |
+
 ## Commands
 
 | Command | Where | What it does |
@@ -841,7 +851,7 @@ set `web.public_url` to share it.
 
 ## Development
 ```
-.venv\Scripts\python -m unittest discover -s tests -t .
+.venv\Scripts\python -m unittest            # from the repository root
 ```
 The tests use fakes for Slack and Zoom and never touch the network.
 

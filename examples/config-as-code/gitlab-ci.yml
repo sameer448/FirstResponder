@@ -20,7 +20,7 @@
 
 variables:
   FIRSTRESPONDER_REPO_URL: https://github.com/your-org/FirstResponder.git
-  FIRSTRESPONDER_REF: v0.9.0          # a tag or branch: the version you run in production
+  FIRSTRESPONDER_REF: v0.11.0          # a tag or branch: the version you run in production
   CONTAINER_NAME: firstresponder      # ECS only: the container in the task definition
   PIP_CACHE_DIR: $CI_PROJECT_DIR/.cache/pip
 
