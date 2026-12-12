@@ -20,7 +20,9 @@ runbooks and retrospectives. A web UI and a REST API sit on the same data.
   or PostgreSQL.
 - **No public URL needed:** Slack uses Socket Mode (outbound only). The web UI
   and API listen locally unless put behind a reverse proxy.
-- **Ready on install:** `python -m firstresponder setup` connects Slack,
+- **Ready on install:** started for the first time, FirstResponder serves a
+  setup page in the browser (guarded by a one-time code) that connects Slack,
+  chooses who responds to each kind of incident from the workspace's members,
   writes a starter configuration, creates the first admin and sends a welcome
   message. `doctor` checks the setup.
 - **Tests:** 293, all passing (`python -m unittest`), plus PostgreSQL and

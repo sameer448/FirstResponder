@@ -26,6 +26,15 @@ import argparse
 import logging
 import os
 import sys
+
+if sys.version_info < (3, 12):
+    sys.exit("FirstResponder needs Python 3.12 or newer; this is " + sys.version.split()[0]
+             + " (" + sys.executable + ").\n"
+             "Create its environment and run it from there:\n"
+             "  py -3.12 -m venv .venv            (python3.12 -m venv .venv on macOS/Linux)\n"
+             "  .venv\\Scripts\\python -m pip install -r requirements.txt\n"
+             "  .venv\\Scripts\\python -m firstresponder")
+
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -243,7 +252,20 @@ def cmd_user(args) -> None:
         print(f"{name} is {args.action}d.")
 
 
+def _setup_in_browser() -> None:
+    """No Slack tokens yet: serve the setup wizard until it is finished, then
+    carry on starting FirstResponder with what it wrote."""
+    from .onboarding import in_docker
+    from .web.setup_wizard import serve_setup
+
+    serve_setup(_config_path(), docker=in_docker())
+    load_dotenv(_config_path().resolve().parent / ".env")
+
+
 def cmd_run(_args) -> None:
+    if not (os.environ.get("SLACK_BOT_TOKEN") and os.environ.get("SLACK_APP_TOKEN")):
+        _setup_in_browser()
+
     from slack_bolt import App
     from slack_bolt.adapter.socket_mode import SocketModeHandler
 
@@ -362,7 +384,6 @@ def cmd_setup(args) -> None:
 
     opts = SetupOptions(config_path=_config_path(), pack=args.pack, bot_token=args.bot_token,
                         app_token=args.app_token, email=args.email, timezone=args.timezone,
-                        invite=[e for e in (args.invite or "").split(",") if e.strip()] if args.invite is not None else None,
                         postgres=args.postgres, force=args.force, interactive=not args.yes)
     code = run_setup(opts, ask=input, ask_secret=getpass.getpass, out=print,
                      client_factory=lambda token: WebClient(token=token))
@@ -378,6 +399,13 @@ def cmd_doctor(_args) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
+    try:
+        import slack_bolt  # noqa: F401
+        import sqlalchemy  # noqa: F401
+    except ImportError as exc:
+        sys.exit(f"A package FirstResponder needs is missing ({exc.name}). Install them with\n"
+                 f"  {sys.executable} -m pip install -r requirements.txt\n"
+                 "or run FirstResponder with the Python of its environment (.venv\\Scripts\\python).")
     load_dotenv(Path(".env"))
     load_dotenv(_config_path().resolve().parent / ".env")
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
@@ -387,13 +415,13 @@ def main(argv: list[str] | None = None) -> None:
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("run", help="run FirstResponder (the default)")
     sub.add_parser("migrate", help="bring the database schema up to date")
-    st = sub.add_parser("setup", help="guided first run: Slack app, tokens, starter settings, first admin")
+    st = sub.add_parser("setup", help="set up in the terminal (or just run FirstResponder: it opens a setup "
+                                      "page in your browser)")
     st.add_argument("--pack", choices=("general", "security"), help="starter settings (asked if left out)")
     st.add_argument("--bot-token", help="Slack bot token xoxb-... (default: SLACK_BOT_TOKEN, or asked)")
     st.add_argument("--app-token", help="Slack app-level token xapp-... (default: SLACK_APP_TOKEN, or asked)")
     st.add_argument("--email", help="your Slack email: welcome message and web UI account")
     st.add_argument("--timezone", help="IANA time zone for channel names, e.g. Europe/Berlin")
-    st.add_argument("--invite", help="emails invited to every incident, separated by commas")
     st.add_argument("--postgres", action="store_true", help="use the Postgres container (docker-compose.postgres.yml)")
     st.add_argument("--force", action="store_true", help="replace an existing settings file with the starter")
     st.add_argument("--yes", action="store_true", help="ask nothing; use the options given and the defaults")

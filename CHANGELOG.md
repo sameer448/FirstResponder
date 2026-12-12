@@ -3,6 +3,31 @@
 Each version upgrades its database on its own at start-up (Alembic
 migrations); back up the database before upgrading.
 
+## Unreleased
+
+### Setup in the browser
+- **A setup page:** started without Slack tokens, FirstResponder serves a
+  setup page instead of exiting. It prints the address and a one-time setup
+  code; ten wrong codes lock the page until a restart.
+- **The steps:**
+  1. connect Slack: one click creates the app from the manifest, and the
+     tokens are checked on the spot;
+  2. choose the general or security starter;
+  3. choose who is invited to each kind of incident, from the Slack
+     workspace's members (a grid for small workspaces, searchable lists for
+     larger ones) or by email, plus the time zone, pre-filled from the
+     browser;
+  4. create your admin account with your own password, and pick yourself in
+     Slack for the welcome message;
+  5. review. FirstResponder then starts without a restart.
+- **Ports:** if 8080 is taken, the next free port is used and saved in the
+  settings.
+- **Who is invited is set per incident type.** The command-line setup no
+  longer asks for one list of people for every incident; its `--invite`
+  option is gone.
+- **Clear messages** instead of tracebacks when FirstResponder is started
+  with Python older than 3.12, or without its packages installed.
+
 ## 0.12.0 (2026-12-13)
 
 First public preview: the security and reliability fixes below, CI on SQLite

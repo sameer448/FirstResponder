@@ -140,7 +140,6 @@ connects out to Slack), so it needs no public URL, tunnel or open port.
 ```
 py -3.12 -m venv .venv                                   # python3.12 -m venv .venv on macOS/Linux
 .venv\Scripts\python -m pip install -r requirements.txt
-.venv\Scripts\python -m firstresponder setup
 .venv\Scripts\python -m firstresponder
 ```
 
@@ -150,34 +149,43 @@ image; to use the published one instead, replace `build: .` with
 
 ```
 mkdir config
-docker compose run --rm firstresponder python -m firstresponder setup
 docker compose up -d
+docker compose logs firstresponder        # shows the setup address and code
 ```
 
-`setup` walks you through everything, in about five minutes:
+The first time it starts, FirstResponder opens a **setup page in your
+browser** instead of the bot. It prints the address (http://localhost:8080,
+or the next free port if 8080 is taken) and a **one-time setup code**, so
+only the person installing it can complete setup. About five minutes:
 
-1. It prints a link that **creates the Slack app with everything filled in**
-   (from `slack_manifest.yaml`); you generate the app-level token and install
-   the app, and paste the two tokens (they are not shown as you type).
-2. It **checks both tokens with Slack**, including the permissions, and says
-   exactly what to fix if something is wrong.
-3. It asks for the **starter**: `general` (service outage, security, data or
-   privacy, other) or `security` (adds phishing, compromised account,
-   ransomware and data breach, a Legal role, breach-assessment and
-   materiality forms, and a workflow that escalates material incidents to
-   Legal), your time zone, and who to invite to every incident (optional).
-4. It writes `firstresponder.yaml`, the `workflows/` folder and `.env` (the
-   tokens), never overwriting files you already have, creates your **web UI
-   admin** with a generated password (shown once), and sends you a
-   **welcome message** in Slack if you give your Slack email.
+1. **Connect Slack:** a button creates the Slack app with everything filled
+   in (from `slack_manifest.yaml`). Generate the app-level token, install the
+   app, and paste the two tokens. They are checked with Slack straight away,
+   permissions included, and anything wrong is explained.
+2. **Choose a starter:**
+   - **General:** service outage, security, data or privacy, other.
+   - **Security team:** adds phishing, compromised account, ransomware and
+     data breach, a Legal role, breach-assessment and materiality forms, and
+     a workflow that escalates material incidents to Legal.
+3. **Who responds:** for each kind of incident, choose who is invited to its
+   channel, picked from your Slack workspace or by email. Leave any of them
+   empty: the person who declares is always invited, and you can change it
+   under **Settings → Incident types**. Plus your time zone.
+4. **Your account:** the first web UI administrator (your own user name and
+   password), and you in Slack, for a welcome message.
+5. **Review and finish:** FirstResponder saves the settings,
+   `workflows/` and `.env` (never overwriting files you already have), then
+   starts. The page moves on to sign-in.
 
 Then, in Slack, type **`/ir drill`** for a practice incident, or **`/ir`** for
-a real one. The web UI is at http://127.0.0.1:8080.
+a real one.
 
-`setup` also runs without questions, e.g. for automation:
-`setup --yes --pack security --bot-token xoxb-… --app-token xapp-… --email you@acme.com --timezone Europe/Berlin --invite oncall@acme.com`.
-(Started without any settings, FirstResponder also writes the general
-starter itself.)
+**Setting up without a browser:** `python -m firstresponder setup` does the
+same in the terminal, and `setup --yes --pack security --bot-token xoxb-…
+--app-token xapp-… --email you@acme.com --timezone Europe/Berlin` runs it
+unattended. Started with Slack tokens in its environment but no settings
+(as in a container platform), FirstResponder writes the general starter
+itself.
 
 **Check the setup any time** with `python -m firstresponder doctor`. It checks
 the settings and workflows, every secret they need, both Slack tokens and
