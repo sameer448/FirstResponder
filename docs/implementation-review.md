@@ -1,6 +1,6 @@
 # FirstResponder: implementation review
 
-State of FirstResponder **0.11.0** on `main` (2026-12-13): what is built, how
+State of FirstResponder **0.12.0** on `main` (2026-12-13): what is built, how
 well it has been verified, and the points that most need a reviewer's eye.
 [architecture.md](architecture.md) explains how each part works inside;
 [CHANGELOG.md](../CHANGELOG.md) lists the changes by version.
@@ -23,8 +23,9 @@ runbooks and retrospectives. A web UI and a REST API sit on the same data.
 - **Ready on install:** `python -m firstresponder setup` connects Slack,
   writes a starter configuration, creates the first admin and sends a welcome
   message. `doctor` checks the setup.
-- **Tests:** 268, all passing (`python -m unittest`). They use fakes for
-  Slack, HTTP services and the model; nothing calls the network.
+- **Tests:** 293, all passing (`python -m unittest`), plus PostgreSQL and
+  Docker checks in CI. They use fakes for Slack, HTTP services and the model;
+  nothing calls the network.
 
 ## 2. Features
 
@@ -35,10 +36,11 @@ runbooks and retrospectives. A web UI and a REST API sit on the same data.
 | Custom fields and forms | Typed fields shown by type or severity; named forms filled in any time or requested from a person with a due time |
 | Runbooks | Checklists whose steps become assigned, due tasks; auto-attach by type or severity |
 | Workflows | YAML triggers, rules and steps; Slack, incident, PagerDuty, Opsgenie, Jira, Linear and HTTP actions; manual and scheduled triggers; dry run; scenario tests and pull request impact reports |
-| Reliable runs | Queued in the database; resumed after a restart; retries with backoff for temporary failures; interrupted unsafe steps wait for a person (retry, skip, stop); race-safe `once_per_incident` |
+| Reliable runs | Queued in the database; resumed after a restart; retries with backoff for temporary failures; interrupted unsafe steps wait for a person (retry, skip, stop); race-safe `once_per_incident`; cancelled when the incident is resolved before a late retry, or when the workflow is switched off; Cancel button; crash-loop limit |
+| Outbound policy | Secrets leave only through named connections; FirstResponder's own secrets never; no private, loopback or metadata destinations unless allowed (checked at connect time) |
 | Retrospectives and AI | Retros in the channel; optional AI catch-ups and retro summaries (redacted, drafts only, off by default) |
 | Metrics | Time to resolve and first update, overdue rate, follow-ups, retros, per type, severity and runbook; CSV and API |
-| Web UI | Dashboard, incidents, tasks, workflow runs, metrics, settings editor with history; viewer, responder and admin roles; SSO (OIDC); audit log; strict CSP, CSRF |
+| Web UI | Dashboard, incidents, tasks, workflow runs, metrics, settings editor with history; viewer, responder and admin roles; SSO (OIDC, ID token signatures verified); audit log; strict CSP, CSRF |
 | API and webhooks | REST v1 with scoped keys; signed, retried outbound webhooks; alert intake |
 | Config as code | `managed_by: git` read-only mode; GitHub and GitLab pipelines; deploys over SSH or to AWS ECS |
 | First run | `setup` wizard, `doctor`, general and security starter packs, Docker quick start (SQLite) and Postgres option |
@@ -47,66 +49,45 @@ runbooks and retrospectives. A web UI and a REST API sit on the same data.
 
 | Area | Status |
 |---|---|
-| Unit and integration tests | 268 passing; fakes only |
-| Web UI | Smoke test renders 72 pages against real data with no errors and no inline styles |
+| Unit and integration tests | 293 passing on Windows and in CI (Linux); fakes only |
+| PostgreSQL | CI runs migrations, the claim race with fencing, the duplicate-dispatch and `once_per_incident` keys, and a workflow end to end against `postgres:17` |
+| Docker image | CI builds it and checks the non-root user, the data volume, `setup`, `doctor`, the starter settings and both compose files; tags publish multi-arch images to `ghcr.io` |
+| Web UI | Smoke test renders every page against real data with no errors and no inline styles |
 | Slack | Running against a test workspace; `setup` and `doctor` run end to end against it (token and scope checks) |
-| Database migrations to 0011 | Applied to a real SQLite database; upgrade from a populated 0009 database tested |
-| Durable runs | Crash recovery, lease fencing, retries and an 8-thread claim race tested on SQLite; real worker threads tested |
+| Database migrations to 0011 | Applied to a real SQLite database; upgrade from a populated 0009 database tested; fresh install on PostgreSQL in CI |
+| Outbound policy | Connect-time refusal tested with a real local server; validation and runtime checks tested |
+| SSO | Signed tokens, forged, unsigned, HMAC and unknown-key tokens, and key rotation tested against a fake provider; not yet against a real provider |
 | Opsgenie, Linear, Jira, PagerDuty | Local fake servers only, not real accounts |
-| PostgreSQL | **Not run.** Queries are standard (`ON CONFLICT DO NOTHING … RETURNING`, conditional `UPDATE`), but there is no Postgres here or in CI |
-| Docker images and compose files | **Not built or run** (no Docker on the development machine) |
-| GitHub, GitLab and ECS pipelines | Lint-checked, helper scripts tested; **not run end to end** |
-| Welcome message | Code path tested with a fake; not sent to a real user yet |
+| GitHub, GitLab and ECS config-as-code pipelines | Lint-checked, helper scripts tested; not run end to end |
+| Git history | Scanned for secrets: none (only test fixtures and placeholders) |
 
 ## 4. Open points
 
-**Security (fix before outside organisations use it)**
-1. **Workflow HTTP calls can reach any host with any secret.** An
-   `http.request` step can name any environment variable in
-   `headers_from_env` and send it to any https address. Anyone who can edit
-   workflows, which means any admin in web-managed mode, could send the Slack
-   token elsewhere. Calls can also reach private and cloud-metadata
-   addresses. Needs named connection profiles (approved host plus the secrets
-   it may use) and a destination policy.
-2. **SSO ID token signatures are not verified.** Issuer, audience, expiry and
-   nonce are checked over verified TLS, which OIDC Core 3.1.3.7 permits. Add
-   JWKS signature checks with a maintained library.
-3. **Restricted incidents:** admins can read every incident. Per-incident
+**Security and access**
+1. **Restricted incidents:** admins can read every incident. Per-incident
    access (grants for private and restricted incidents) is the next larger
    piece of work.
-4. **AI redaction is pattern-based** and misses IPv6 addresses and phone
+2. **AI redaction is pattern-based** and misses IPv6 addresses and phone
    numbers. It is off by default.
-5. **The test workspace's Slack tokens** were exposed in an early chat and
-   should be rotated.
+3. **Outbound calls ignore proxy settings,** so an organisation that requires
+   an egress proxy cannot use workflow HTTP calls yet.
 
-**Workflow reliability (follow-ups from the 0.11 review)**
-6. **A delayed retry can fire after the incident is resolved.** For example, a
-   PagerDuty trigger waiting to retry could open a page after the resolve.
-   Retries should re-check that the incident is open, or be cancelled by the
-   matching close step.
-7. **Disabling a workflow does not stop its queued runs,** and there is no
-   **Cancel** for queued or retrying runs.
-8. **No crash-loop limit:** a safe-to-repeat step that crashes the process is
-   repeated on every restart. Recovery should stop after the retry limit.
-9. **A run interrupted by a crash waits up to 5 minutes** (its lease) before
+**Workflow reliability**
+4. **A run interrupted by a crash waits up to 5 minutes** (its lease) before
    it resumes. A shorter lease with renewal during long steps would cut that.
-10. **No health signal:** `/healthz` does not report worker liveness, queue
-    depth or runs that need attention.
-11. **Runs that need attention can wait forever** (one notice, no reminder),
-    and they hold their `once_per_incident` slot.
-12. **An incident change and its event are two transactions.** A crash
-    between them loses the event. Fixing it needs a unit-of-work refactor.
+5. **No health signal for workers:** `/healthz` does not report worker
+   liveness, queue depth or runs that need attention.
+6. **Runs that need attention get one notice** and no reminder.
+7. **An incident change and its event are two transactions.** A crash
+   between them loses the event. Fixing it needs a unit-of-work refactor.
 
 **Product and operations**
-13. **Releases and images:** there is no published image yet. The
-    config-as-code examples pin `FIRSTRESPONDER_REF: v0.11.0`, which needs the
-    `v0.11.0` tag.
-14. **Single instance only;** high availability needs the work in point 12
-    and Postgres-tested workers.
-15. **Opsgenie:** Atlassian has announced end of support (around April 2027).
-    For a free, self-hosted pager, GoAlert can be reached with `http.request`
-    today; a dedicated action is planned.
-16. **Not built yet:**
+8. **Single instance only;** high availability needs the work in point 7.
+9. **Opsgenie:** Atlassian has announced end of support (around April 2027).
+   For a free, self-hosted pager, GoAlert can be reached today through
+   `http.request` and a connection with `allow_private_network`; a dedicated
+   action is planned.
+10. **Not built yet:**
     - computed fields and nested conditions;
     - a status page;
     - Google Meet;
@@ -117,9 +98,12 @@ runbooks and retrospectives. A web UI and a REST API sit on the same data.
 
 1. `firstresponder/service.py`: every incident change.
 2. `firstresponder/workflows.py`: the engine, durable runs and the actions.
-3. `firstresponder/config.py`: the settings schema and validation.
-4. `firstresponder/onboarding.py` and `firstresponder/starter/`: the first run.
-5. `firstresponder/web/app.py`, `web/auth.py` and `sso.py`: the web surface.
-6. `firstresponder/api.py` and `apikeys.py`: the API and key scopes.
-7. `firstresponder/ai.py`: what is sent to a model, and redaction.
-8. [config-as-code.md](config-as-code.md): the deployment model.
+3. `firstresponder/config.py`: the settings schema and validation, including
+   connections.
+4. `firstresponder/outbound.py`: the connect-time destination guard.
+5. `firstresponder/onboarding.py` and `firstresponder/starter/`: the first run.
+6. `firstresponder/web/app.py`, `web/auth.py` and `sso.py`: the web surface
+   and sign-in.
+7. `firstresponder/api.py` and `apikeys.py`: the API and key scopes.
+8. `firstresponder/ai.py`: what is sent to a model, and redaction.
+9. [config-as-code.md](config-as-code.md): the deployment model.

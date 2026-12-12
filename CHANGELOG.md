@@ -3,7 +3,17 @@
 Each version upgrades its database on its own at start-up (Alembic
 migrations); back up the database before upgrading.
 
-## Unreleased
+## 0.12.0 (2026-12-13)
+
+First public preview: the security and reliability fixes below, CI on SQLite
+and PostgreSQL, and a published container image
+(`ghcr.io/sameer448/firstresponder:0.12`).
+
+### Project
+- **CI:** tests on SQLite and PostgreSQL, Docker image checks, and
+  multi-arch images published to `ghcr.io` on release tags.
+- **Open-source files:** `SECURITY.md`, `CONTRIBUTING.md`, a code of
+  conduct, and issue and pull request templates.
 
 ### Security
 - **Connections:** a workflow step can send a secret only through a named
