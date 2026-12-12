@@ -1,0 +1,12 @@
+# Keep secrets, data and local state out of the Docker build context.
+.env
+*.env
+config/
+*.db
+*.db.bak*
+*.log
+.venv/
+.git/
+__pycache__/
+firstresponder.yaml
+workflows/
