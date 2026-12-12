@@ -1,0 +1,33 @@
+# Workflow tests: "when this happens to an incident like this, exactly these
+# workflows run, with these steps". Run them with
+#   python -m firstresponder workflows test
+# Nothing is sent: the steps are only filled in, as in the web console's dry run.
+scenarios:
+  - name: SEV1 security incident declared escalates
+    event: incident.declared
+    incident: {type: security, severity: sev1, custom_fields: {affected_systems: [Email]}}
+    expect:
+      runs: [sev1-security-escalation]          # exactly these, nothing else
+      steps:
+        sev1-security-escalation:
+          actions: [slack.invite, slack.post_message, slack.dm]
+          text_contains: "SEV1 security incident"
+
+  - name: SEV2 security incident does not escalate
+    event: incident.declared
+    incident: {type: security, severity: sev2, custom_fields: {affected_systems: [VPN]}}
+    expect:
+      runs: []
+
+  - name: Raising a security incident to SEV1 escalates
+    event: incident.severity_changed
+    event_data: {from: sev2, to: sev1}
+    incident: {type: security, severity: sev1, custom_fields: {affected_systems: [VPN]}}
+    expect:
+      includes: [sev1-security-escalation]
+
+  - name: Phishing incidents are not escalated by the security workflow
+    event: incident.declared
+    incident: {type: phishing, severity: sev1, custom_fields: {affected_systems: [Email]}}
+    expect:
+      excludes: [sev1-security-escalation]

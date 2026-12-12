@@ -12,7 +12,7 @@ permissions:
 
 env:
   FIRSTRESPONDER_REPO: your-org/FirstResponder   # where you get FirstResponder from
-  FIRSTRESPONDER_REF: v0.6.0                     # the version you run in production
+  FIRSTRESPONDER_REF: v0.7.0                     # the version you run in production
 
 jobs:
   validate:
@@ -41,15 +41,68 @@ jobs:
         run: pip install -r .firstresponder/requirements.txt yamllint==1.35.1
 
       - name: Lint YAML (duplicate keys are silently accepted by YAML parsers)
-        run: yamllint --strict firstresponder.yaml workflows/
+        run: yamllint --strict firstresponder.yaml workflows/ $(test -d workflow-tests && echo workflow-tests/)
 
-      - name: Validate settings and workflows
+      - name: Validate settings, workflows and templates
         env:
           FIRSTRESPONDER_CONFIG: ${{ github.workspace }}/firstresponder.yaml
           PYTHONPATH: ${{ github.workspace }}/.firstresponder
         run: python -m firstresponder workflows check
 
+      - name: Run workflow tests
+        env:
+          FIRSTRESPONDER_CONFIG: ${{ github.workspace }}/firstresponder.yaml
+          PYTHONPATH: ${{ github.workspace }}/.firstresponder
+        run: python -m firstresponder workflows test
+
       - name: Scan for secrets
         run: |
           docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.18.4 \
             detect --source /repo --no-git --redact --verbose
+
+  impact:
+    # A comment on the pull request: which workflows changed, and which test
+    # scenarios now behave differently from the base branch. Informational:
+    # the validate job is what blocks merging.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out the base branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .base
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.FIRSTRESPONDER_REPO }}
+          ref: ${{ env.FIRSTRESPONDER_REF }}
+          path: .firstresponder
+          token: ${{ secrets.FIRSTRESPONDER_REPO_TOKEN || github.token }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .firstresponder/requirements.txt
+      - run: pip install -r .firstresponder/requirements.txt
+      - name: Work out the impact
+        env:
+          FIRSTRESPONDER_CONFIG: ${{ github.workspace }}/firstresponder.yaml
+          PYTHONPATH: ${{ github.workspace }}/.firstresponder
+        run: python -m firstresponder workflows impact --base .base/firstresponder.yaml > impact.md
+      - name: Post or update the comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          id=$(gh api "repos/${{ github.repository }}/issues/$PR/comments" --paginate \
+                --jq '.[] | select(.body | contains("<!-- firstresponder-workflow-impact -->")) | .id' | tail -n 1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/${{ github.repository }}/issues/comments/$id" -F body=@impact.md > /dev/null
+          else
+            gh pr comment "$PR" --body-file impact.md
+          fi

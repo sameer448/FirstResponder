@@ -492,9 +492,18 @@ cannot set each other off in a loop.
 **Checking and testing.**
 
 ```
-python -m firstresponder workflows check                     # validate every file and list them
+python -m firstresponder workflows check                     # validate every file, templates included
+python -m firstresponder workflows test                      # run the scenarios in workflow-tests/
+python -m firstresponder workflows impact --base ../main/firstresponder.yaml   # what a change does
 python -m firstresponder workflows dry-run sev1-security-escalation --incident 4
 ```
+
+`check` also fills every template with a sample incident, so a misspelled
+variable (`{{ incident.nmae }}`) fails instead of sending blank text. `test`
+runs **workflow tests**: scenarios such as "a SEV1 security incident is
+declared: exactly `sev1-security-escalation` runs, with these steps". See
+[docs/config-as-code.md](docs/config-as-code.md) for the format and the CI
+setup that runs them on every pull request.
 
 FirstResponder checks every workflow at startup and refuses to start if one
 is wrong. The error names the file, the workflow and the step.
