@@ -946,6 +946,12 @@ def _definition(wf: Workflow) -> dict:
                        "continue_on_error": st.continue_on_error, "retries": st.retries} for st in wf.steps]}
 
 
+# Actions that reach outside Slack and FirstResponder (paging, tickets, any URL):
+# skipped on practice incidents, so a drill never pages anyone or opens a ticket.
+OUTSIDE_ACTIONS = frozenset({"pagerduty.event", "opsgenie.alert", "jira.create_issue", "linear.create_issue",
+                             "http.request"})
+
+
 def repeat_safe(step: dict) -> bool:
     spec = ACTIONS.get(step.get("action"))
     if spec is None:
@@ -1127,8 +1133,11 @@ class WorkflowEngine:
                 spec = ACTIONS.get(step["action"])
                 if spec is None:
                     raise StepError(f"unknown action {step['action']!r}")
-                entry["detail"] = spec.run(scope, ctx, step.get("params") or {}, run.incident_id)
-                entry["status"] = "succeeded"
+                if step["action"] in OUTSIDE_ACTIONS and (ctx.get("incident") or {}).get("drill"):
+                    entry["status"], entry["detail"] = "skipped", "practice incident: nothing was sent"
+                else:
+                    entry["detail"] = spec.run(scope, ctx, step.get("params") or {}, run.incident_id)
+                    entry["status"] = "succeeded"
             except Exception as exc:
                 kind, retry_after = failure_kind(exc)
                 reason = _slack_code(exc) if getattr(exc, "response", None) is not None else (str(exc) or type(exc).__name__)

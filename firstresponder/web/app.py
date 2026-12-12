@@ -460,7 +460,7 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
         incidents = all_incidents(view)
         visible_ids = {i.id for i in incidents}
         open_ = sorted([i for i in incidents if i.is_open], key=lambda i: (sev_rank(i.severity_slug), -i.id))
-        month = [i for i in incidents if i.created_at >= now - timedelta(days=30)]
+        month = [i for i in incidents if i.created_at >= now - timedelta(days=30) and not i.is_drill]
         resolved = [i for i in month if i.resolved_at]
         mttr = None
         if resolved:

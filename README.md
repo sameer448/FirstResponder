@@ -27,6 +27,7 @@ Apache-2.0 licensed.
 | Command | Where | What it does |
 |---|---|---|
 | `/ir` or `/ir <type>` | anywhere | Opens the declare form. `/ir cybersecurity incident` preselects Security. |
+| `/ir drill` | anywhere | Starts a practice incident: no paging or tickets, only you invited, not in the metrics. |
 | `/ir update` | incident channel | Posts a status update: status, severity, current status, next steps, next update. Moves the reminder. |
 | `/ir lead [@person]` | incident channel | Takes the lead yourself, or hands it to someone (they are added to the channel). |
 | `/ir roles` | incident channel | Assigns roles: Incident Lead, Communications Lead, Technical Lead, Scribe (configurable). Assignees are added to the channel. |
@@ -115,42 +116,86 @@ incidents or one type or severity:
 reporting. `GET /api/v1/metrics?days=90&type=&severity=` returns the same as
 JSON. Private incidents count only for people (and API keys) that can see them.
 
-## Quick start (a test workspace on your own computer)
+## Quick start
 
-FirstResponder uses Slack **Socket Mode**: it connects out to Slack, so it
-needs no public URL, tunnel or open port.
+FirstResponder ships with a **starter setup that works as soon as it is
+installed**: incident types, severities, roles, runbooks and Slack-only
+workflows, with nothing to edit first. It uses Slack **Socket Mode** (it
+connects out to Slack), so it needs no public URL, tunnel or open port.
 
-1. **Create the Slack app.** At api.slack.com/apps choose **Create New App →
-   From a manifest**, pick your workspace and paste `slack_manifest.yaml`.
-   Then:
-   - **Basic Information → App-Level Tokens → Generate**, with the
-     `connections:write` scope. This is `SLACK_APP_TOKEN` (`xapp-…`).
-   - **Install App → Install to Workspace.** The Bot User OAuth Token is
-     `SLACK_BOT_TOKEN` (`xoxb-…`).
-2. **Configure.**
-   ```
-   copy .env.example .env                              # paste the two tokens
-   copy firstresponder.example.yaml firstresponder.yaml
-   ```
-   In `firstresponder.yaml`, set the people to invite for each incident type
-   (Slack user IDs or emails) and your playbook links. To find someone's
-   Slack user ID, open their profile, then **⋮ → Copy member ID**.
-3. **Run.**
-   ```
-   py -3.12 -m venv .venv
-   .venv\Scripts\python -m pip install -r requirements.txt
-   .venv\Scripts\python -m firstresponder
-   ```
-4. In Slack, type `/ir security`.
+**With Python 3.12**
 
-Incident data is stored in SQLite (`firstresponder.db`) by default.
+```
+py -3.12 -m venv .venv                                   # python3.12 -m venv .venv on macOS/Linux
+.venv\Scripts\python -m pip install -r requirements.txt
+.venv\Scripts\python -m firstresponder setup
+.venv\Scripts\python -m firstresponder
+```
 
-5. **Optional: the web UI.** In `firstresponder.yaml` set `web: {enabled: true}`,
-   create your account and restart:
-   ```
-   .venv\Scripts\python -m firstresponder user create admin --role admin
-   ```
-   Then open http://127.0.0.1:8080 and sign in.
+**With Docker** (data in a volume, SQLite)
+
+```
+mkdir config
+docker compose run --rm firstresponder python -m firstresponder setup
+docker compose up -d
+```
+
+`setup` walks you through everything, in about five minutes:
+
+1. It prints a link that **creates the Slack app with everything filled in**
+   (from `slack_manifest.yaml`); you generate the app-level token and install
+   the app, and paste the two tokens (they are not shown as you type).
+2. It **checks both tokens with Slack**, including the permissions, and says
+   exactly what to fix if something is wrong.
+3. It asks for the **starter**: `general` (service outage, security, data or
+   privacy, other) or `security` (adds phishing, compromised account,
+   ransomware and data breach, a Legal role, breach-assessment and
+   materiality forms, and a workflow that escalates material incidents to
+   Legal), your time zone, and who to invite to every incident (optional).
+4. It writes `firstresponder.yaml`, the `workflows/` folder and `.env` (the
+   tokens), never overwriting files you already have, creates your **web UI
+   admin** with a generated password (shown once), and sends you a
+   **welcome message** in Slack if you give your Slack email.
+
+Then, in Slack, type **`/ir drill`** for a practice incident, or **`/ir`** for
+a real one. The web UI is at http://127.0.0.1:8080.
+
+`setup` also runs without questions, e.g. for automation:
+`setup --yes --pack security --bot-token xoxb-… --app-token xapp-… --email you@acme.com --timezone Europe/Berlin --invite oncall@acme.com`.
+(Started without any settings, FirstResponder also writes the general
+starter itself.)
+
+**Check the setup any time** with `python -m firstresponder doctor`. It checks
+the settings and workflows, every secret they need, both Slack tokens and
+their permissions, the database and the web UI accounts, and says what to fix.
+
+### Practice incidents (drills)
+
+`/ir drill` opens the declare form for a **practice incident**. It works
+like a real one (channel, pinned card, updates, roles, tasks, runbooks,
+workflows, retrospective) with these differences, so a team can try
+FirstResponder safely right after installing it:
+
+- the channel name says `drill` and the pinned card says **PRACTICE**;
+- only the person who starts it is invited (add others with `/ir roles` or
+  Slack), there is no Zoom bridge and no announcement;
+- workflow steps that reach outside Slack (`pagerduty.event`,
+  `opsgenie.alert`, `jira.create_issue`, `linear.create_issue`,
+  `http.request`) are skipped and logged as such, so a drill never pages
+  anyone or opens a ticket;
+- it is left out of the metrics and the dashboard's 30-day figures.
+
+Webhooks and the API still carry drills, marked `"drill": true`. The API
+can declare one with `"drill": true`.
+
+### Making it yours
+
+Everything is in `firstresponder.yaml` (or **Settings** in the web UI):
+who is invited to each kind of incident (`invite_users`, emails or Slack IDs),
+your playbook links (`default_bookmarks`), runbooks, custom fields and forms.
+`firstresponder.example.yaml` explains every option. To page on-call, add
+your PagerDuty key to `.env` and switch on `workflows/page-on-call.yaml`
+(the steps are in the file).
 
 ## Web UI
 
@@ -736,13 +781,25 @@ files in [examples/config-as-code/](examples/config-as-code), including a
 deploy to AWS ECS (Fargate), for GitHub or GitLab. Set `managed_by: {source: git, repository: ...}`
 to make the settings pages read-only, so the pipeline is the only way in.
 
-Put `firstresponder.yaml` and your `workflows/` folder in a `config/`
-folder (the web UI saves changes there, so it is mounted writable). Copy
-`.env.example` to `.env`, add `POSTGRES_PASSWORD`, then run
-`docker compose up -d`. This starts FirstResponder and Postgres. Run exactly
-**one** FirstResponder instance. For the web UI inside Docker, set
-`api.host: 0.0.0.0` in the config; compose publishes it on `127.0.0.1:8080`
-of the host only.
+**Docker with Postgres.** `docker-compose.yml` runs FirstResponder with
+SQLite in a volume, which is fine for a team handling a few incidents a week.
+For Postgres:
+
+```
+mkdir config
+docker compose run --rm firstresponder python -m firstresponder setup --postgres
+docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d
+docker compose -f docker-compose.yml -f docker-compose.postgres.yml exec firstresponder python -m firstresponder user create admin --role admin --generate
+```
+
+`setup --postgres` generates the database password: it goes to
+`config/postgres.env` (read only by the database container) and the address
+to `config/.env`. The `config/` folder holds the settings, workflows and
+`.env`; the web UI saves settings there, so it is mounted writable (on Linux,
+create it as the user that runs Docker, uid 1000 inside the container).
+Run exactly **one** FirstResponder instance. Compose publishes the web UI on
+`127.0.0.1:8080` of the host only; put a reverse proxy with TLS in front and
+set `web.public_url` to share it.
 
 ## Configuration notes
 - **Slack user groups** (`invite_groups`) need a paid Slack plan. On the free
@@ -778,6 +835,7 @@ of the host only.
 - [x] Config as code: read-only "managed in git" mode; GitHub and GitLab pipelines; deploys over SSH or to AWS ECS
 - [x] Metrics page and CSV/API export; runbooks; Opsgenie and Linear actions
 - [x] Reliable workflows: runs queued in the database, resumed after a restart, retried on temporary failures, interrupted steps decided by a person
+- [x] Ready on install: guided `setup` (one-click Slack app, token checks, starter settings, first admin, welcome message), `doctor`, general and security starters, practice incidents
 - [ ] Next: computed fields and nested conditions; status page; Google Meet; Microsoft Teams
 - [ ] Later: regulatory clocks (GDPR, SEC, HIPAA) with business-day deadlines
 

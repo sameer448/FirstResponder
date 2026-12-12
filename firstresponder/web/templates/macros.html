@@ -50,6 +50,7 @@
 
 {% macro private_pill(inc) -%}
 {% if inc.is_private %}<span class="pill lock" title="Private incident">{{ icon('lock', 'sm') }}Private</span>{% endif %}
+{% if inc.is_drill %}<span class="pill" title="Practice incident: no paging or tickets, not in the metrics">Practice</span>{% endif %}
 {%- endmacro %}
 
 {% macro avatar(user_id, size='') -%}

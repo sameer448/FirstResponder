@@ -103,10 +103,11 @@ def _shown(config: Config, form: str, blocks: list) -> list:
 
 
 def build_declare(config: Config, *, type_slug: str | None, next_update_default: datetime,
-                  severity_slug: str | None = None, answers: dict | None = None) -> dict:
+                  severity_slug: str | None = None, answers: dict | None = None, drill: bool = False) -> dict:
     severity_slug = severity_slug or config.severities[len(config.severities) // 2].slug
     live = config.has_conditional_fields
-    return _modal(DECLARE, "Declare an incident", "Declare", _shown(config, "declare", [
+    title, submit = ("Start a practice drill", "Start drill") if drill else ("Declare an incident", "Declare")
+    return _modal(DECLARE, title, submit, _shown(config, "declare", [
         _input(B_NAME, "Incident name", _text(max_length=100)),
         _input(B_SUMMARY, "Summary", _text(multiline=True)),
         _dispatching(_input(B_TYPE, "Incident type", _select(config.incident_types, type_slug)), live),
@@ -117,7 +118,7 @@ def build_declare(config: Config, *, type_slug: str | None, next_update_default:
         *_field_blocks(config, "declare", type_slug, severity_slug, {}, answers or {}),
         _input(B_PRIVATE, "Visibility", {"type": "checkboxes", "options": [PRIVATE_OPTION]}, optional=True,
                hint="Private incidents stay off the dashboard, announcements, webhooks and most API keys."),
-    ]))
+    ]), "drill" if drill else "")
 
 
 def build_update(config: Config, inc: Incident, *, next_update_default: datetime,
@@ -274,6 +275,7 @@ class Declaration:
     next_update: datetime
     custom_fields: dict = field(default_factory=dict)  # final values
     private: bool = False
+    drill: bool = False  # a practice incident
 
 
 @dataclass(frozen=True)

@@ -37,6 +37,7 @@ class DeclareIn(BaseModel):
     next_update_at: datetime
     lead: str = Field(description="Slack user ID of the person who will lead the incident, e.g. U0123ABCD")
     private: bool = Field(False, description="Keep it off the dashboard, announcements and webhooks")
+    drill: bool = Field(False, description="A practice incident: no paging or tickets, not in the metrics")
     custom_fields: dict[str, Any] = Field(default_factory=dict, description="slug -> value; see GET /api/v1/config")
 
 
@@ -268,7 +269,7 @@ def create_api(*, service: IncidentService, clock: Callable[[], datetime] | None
             raise HTTPException(422, "next_update_at must be in the future")
         values = fields.apply({}, check_fields("declare", body.type, body.severity, body.custom_fields, None))
         decl = Declaration(body.name.strip(), body.summary, body.type, body.severity, body.current_status,
-                           body.next_steps, when, values, body.private)
+                           body.next_steps, when, values, body.private, body.drill)
         inc = run(lambda: service.declare(decl, body.lead, actor=actor(key)))
         return {"incident": show(repo.get(inc.id))}
 

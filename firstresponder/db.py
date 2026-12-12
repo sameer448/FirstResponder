@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+from sqlalchemy import false as sa_false
 from sqlalchemy import (Boolean, DateTime, ForeignKey, Integer, JSON, String, Text, UniqueConstraint, create_engine,
                         delete, func, select, update)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
@@ -38,6 +39,8 @@ class Incident(Base):
     resolution: Mapped[str] = mapped_column(Text, default="")
     custom_fields: Mapped[dict] = mapped_column(JSON, default=dict)
     is_private: Mapped[bool] = mapped_column(Boolean, default=False)
+    # A practice incident: no paging or tickets, left out of the metrics.
+    is_drill: Mapped[bool] = mapped_column(Boolean, default=False, server_default=sa_false())
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 

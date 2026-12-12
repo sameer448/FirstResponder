@@ -146,7 +146,8 @@ def kickoff_message(*, incident_id, identifier, name, type_name, severity_name, 
                     roles=(), resolved_after: str | None = None, details=(), severity_emoji: str = ":red_circle:",
                     status_emoji: str = ":mag:", created_at: datetime | None = None, tasks: tuple[int, int] = (0, 0),
                     update_count: int = 0, web_url: str | None = None,
-                    private: bool = False, catch_up: bool = False, forms: bool = False) -> tuple[str, list[dict]]:
+                    private: bool = False, catch_up: bool = False, forms: bool = False,
+                    drill: bool = False) -> tuple[str, list[dict]]:
     """The pinned message at the top of the incident channel. It is edited in
     place after every update, role change and task change, so it always shows
     the current state."""
@@ -156,10 +157,14 @@ def kickoff_message(*, incident_id, identifier, name, type_name, severity_name, 
     declared = (f"Declared {slack_date(created_at)} by {mention(declared_by)}" if created_at
                 else f"Declared by {mention(declared_by)}")
     blocks = [
-        _header(f"{icon} {identifier}: {name}"),  # plain_text: shown as typed, never parsed
+        _header(f"{icon} {'PRACTICE · ' if drill else ''}{identifier}: {name}"),  # plain_text: never parsed
         _context(f"{severity_emoji} *{escape(severity_name)}*", f"{status_emoji} *{escape(status_name)}*",
                  f":label: {escape(type_name)}", ":lock: *Private*" if private else "", declared),
     ]
+    if drill:
+        blocks.append(_section(":test_tube: *This is a practice incident (drill).* Nothing here is real: paging, "
+                               "tickets and other outside calls are skipped, nobody else was invited or told, "
+                               "and it is left out of the metrics. Try every button."))
     if resolved:
         blocks.append(_section(f":checkered_flag: *Resolved* after {resolved_after}."))
     people = [("Incident Lead", mention(lead_id))] + [(escape(n), mention(u)) for n, u in roles]
@@ -386,6 +391,7 @@ def help_text(command: str) -> str:
     return "\n".join([
         ":rotating_light: *FirstResponder*",
         f"`{command}` or `{command} <type>`: declare an incident (e.g. `{command} security`)",
+        f":test_tube: `{command} drill`: start a practice incident (no paging, not in the metrics)",
         "",
         "*In an incident channel*",
         f":mega: `{command} update`: post a status update and set the next update time",

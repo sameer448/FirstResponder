@@ -1,0 +1,13 @@
+# When an update on a SEV1 or SEV2 is overdue, message the lead directly.
+id: overdue-update-dm
+name: Remind the lead of an overdue update
+triggers: [incident.update_overdue]
+when:
+  rules:
+    - {field: incident.severity, is: [sev1, sev2]}
+steps:
+  - action: slack.dm
+    users: ["{{ incident.lead }}"]
+    text: >-
+      :hourglass: The update for {{ incident.identifier }} ({{ incident.name }}) is overdue.
+      Post one with the *Update* button on the pinned card, or `/ir update` in {{ incident.slack_channel.id | channel }}.

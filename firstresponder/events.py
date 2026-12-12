@@ -53,6 +53,7 @@ def incident_dict(inc, config, roles: dict[str, str] | None = None) -> dict:
         "name": inc.name,
         "summary": inc.summary,
         "private": bool(getattr(inc, "is_private", False)),
+        "drill": bool(getattr(inc, "is_drill", False)),
         "type": named(config.incident_type, inc.type_slug),
         "severity": named(config.severity, inc.severity_slug),
         "status": named(config.status, inc.status_slug),

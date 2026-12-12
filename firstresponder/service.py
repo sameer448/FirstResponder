@@ -91,7 +91,7 @@ class IncidentService:
             status_slug=self.config.statuses[0].slug, declared_by=user_id, lead_id=user_id,
             current_status=decl.current_status, next_steps=decl.next_steps, next_update_at=decl.next_update,
             update_count=0, resolution="", created_at=now, custom_fields=dict(decl.custom_fields),
-            is_private=bool(decl.private or itype.private),
+            is_private=bool(decl.private or itype.private), is_drill=bool(decl.drill),
         )
         ident = self.identifier(inc)
         self.repo.add_event(inc.id, "declared", actor, f"Declared {ident}: {decl.name}", now)
@@ -101,7 +101,8 @@ class IncidentService:
 
         try:
             # A private incident's channel is named by its identifier, not its name.
-            channel, name = self._create_channel(itype, ident if inc.is_private else decl.name, now)
+            label = ident if inc.is_private else decl.name
+            channel, name = self._create_channel(itype, f"drill {label}" if inc.is_drill else label, now)
         except Exception as exc:
             reason = slack_error(exc)
             log.error("%s: could not create the channel: %s", ident, reason)
@@ -114,8 +115,10 @@ class IncidentService:
         self._publish(events.CHANNEL_CREATED, inc, actor, {"channel_id": channel, "channel_name": name})
 
         notes: list[str] = []
-        self._invite(channel, itype, user_id, notes)
-        zoom_url = self._create_zoom(inc, itype, notes)
+        # A drill invites only the person who started it (they add others), and
+        # makes no bridge and no announcement: it disturbs nobody by surprise.
+        self._invite(channel, itype, user_id, notes, only_declarer=inc.is_drill)
+        zoom_url = None if inc.is_drill else self._create_zoom(inc, itype, notes)
         if zoom_url:
             inc = self.repo.update(inc.id, zoom_url=zoom_url)
         self._add_bookmarks(channel, itype, zoom_url, notes)
@@ -123,7 +126,7 @@ class IncidentService:
         self._set_topic(inc, notes)
         self._post_kickoff(inc, itype, notes)
         inc = self._schedule_reminder(inc, notes)
-        if not inc.is_private:
+        if not (inc.is_private or inc.is_drill):
             self._announce(*messages.announce_message(ident, itype.name, self._severity_name(inc),
                                                       self.config.severity_emoji(inc.severity_slug), inc.lead_id),
                            notes=notes)
@@ -189,8 +192,11 @@ class IncidentService:
                 notes.append(f"Could not list @{group} ({slack_error(exc)})")
         return members
 
-    def _invite(self, channel: str, itype: IncidentType, declarer: str, notes: list[str]) -> None:
-        wanted = [declarer] + self._resolve_users(itype.invite_users, notes) + self._expand_groups(itype.invite_groups, notes)
+    def _invite(self, channel: str, itype: IncidentType, declarer: str, notes: list[str], *,
+                only_declarer: bool = False) -> None:
+        wanted = [declarer]
+        if not only_declarer:
+            wanted += self._resolve_users(itype.invite_users, notes) + self._expand_groups(itype.invite_groups, notes)
         members = [m for m in dict.fromkeys(wanted) if m and m != self.bot_user_id]
         for i in range(0, len(members), INVITE_BATCH):
             batch = members[i:i + INVITE_BATCH]
@@ -237,7 +243,7 @@ class IncidentService:
             status_emoji=self.config.status_emoji(inc.status_slug), created_at=inc.created_at,
             tasks=self.repo.task_counts(inc.id), update_count=inc.update_count or 0, web_url=self.web_url(inc),
             private=bool(inc.is_private), catch_up=self.config.ai.has("catch_up"),
-            forms=any(f.applies(inc) for f in self.config.forms),
+            forms=any(f.applies(inc) for f in self.config.forms), drill=bool(getattr(inc, "is_drill", False)),
         )
 
     def web_url(self, inc: Incident) -> str | None:
@@ -505,7 +511,7 @@ class IncidentService:
         self._set_topic(inc)
         self._publish(events.RESOLVED, inc, actor, {"resolution": resolution,
                                                     "duration_seconds": int(took.total_seconds())})
-        if not inc.is_private:
+        if not (inc.is_private or inc.is_drill):
             self._announce(messages.announce_resolved_text(self.identifier(inc), took))
         if self.retros is not None:
             try:

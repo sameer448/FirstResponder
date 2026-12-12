@@ -10,3 +10,6 @@ firstresponder.yaml
 /workflows/
 # docker compose: your real config folder
 /config/
+postgres.env
+# the starter settings that ship with FirstResponder
+!/firstresponder/starter/*/firstresponder.yaml
