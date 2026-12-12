@@ -1,0 +1,201 @@
+<!doctype html>
+{% from "macros.html" import icon %}
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  {% if step == 'done' %}<meta http-equiv="refresh" content="10;url=/login">{% endif %}
+  <title>Set up · FirstResponder</title>
+  <link rel="preload" href="/static/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/static/app.css?v={{ version }}">
+  <script src="/static/setup.js?v={{ version }}" defer></script>
+</head>
+<body>
+<div class="login setup">
+  <section class="story">
+    <div class="brand"><span class="logo">{{ icon('zap') }}</span><span class="name">FirstResponder<span class="org">Setup</span></span></div>
+    <div>
+      <h2>Ready in about five minutes.</h2>
+      <p>Connect your Slack workspace, pick a starting point, and choose who responds to each kind of incident. Everything can be changed later under Settings.</p>
+      <ol class="setup-steps">
+        {% set order = steps | map(attribute=0) | list %}
+        {% for key, label in steps %}
+        {% set here = (step == key) %}
+        {% set past = step == 'done' or (step in order and order.index(step) > loop.index0) %}
+        <li class="{{ 'current' if here }} {{ 'past' if past }}">
+          <span class="dot">{% if past %}{{ icon('tick', 'sm') }}{% else %}{{ loop.index }}{% endif %}</span>{{ label }}</li>
+        {% endfor %}
+      </ol>
+    </div>
+    <div class="fine">v{{ version }} · Self-hosted · Apache-2.0</div>
+  </section>
+
+  <section class="form">
+    <div class="{{ 'wide' if step in ('people', 'review', 'starter', 'slack', 'done') }}">
+    {% for e in errors or [] %}<div class="flash error">{{ e }}</div>{% endfor %}
+
+    {% if step == 'code' %}
+      <h1>Set up FirstResponder</h1>
+      <p class="sub">Enter the setup code. It is printed in the window (or log) where FirstResponder is running, so only the person installing it can continue.</p>
+      {% if error %}<div class="flash error">{{ error }}</div>{% endif %}
+      {% if locked %}
+      <div class="flash error">Too many wrong codes. Restart FirstResponder to get a new code.</div>
+      {% else %}
+      <form method="post" action="/setup/code">
+        <div class="field"><label for="code">Setup code</label>
+          <input id="code" name="code" autocomplete="off" autocapitalize="characters" placeholder="ABCD-1234" autofocus required></div>
+        <button class="btn primary wide">Continue</button>
+      </form>
+      {% endif %}
+
+    {% elif step == 'slack' %}
+      <h1>Connect Slack</h1>
+      <p class="sub">FirstResponder connects out to Slack, so it needs no public address. Three steps in Slack:</p>
+      <ol class="howto">
+        <li><a class="btn" href="{{ manifest_link }}" target="_blank" rel="noopener noreferrer">{{ icon('plus', 'sm') }} Create the Slack app</a>
+          <div class="help">Opens Slack with everything filled in. Pick your workspace, then <strong>Next</strong> and <strong>Create</strong>.</div></li>
+        <li>In the new app: <strong>Basic Information → App-Level Tokens → Generate Token and Scopes</strong>. Name it anything, add the scope <code>connections:write</code>, generate, and copy the token (<code>xapp-…</code>).</li>
+        <li><strong>Install App → Install to Workspace</strong>, allow it, then copy the <strong>Bot User OAuth Token</strong> (<code>xoxb-…</code>).</li>
+      </ol>
+      {% if s.team %}<div class="flash">Connected to <strong>{{ s.team }}</strong>. Paste new tokens only to change them.</div>{% endif %}
+      <form method="post" action="/setup/slack">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <div class="field"><label for="app">App-level token</label>
+          <input id="app" name="app_token" type="password" autocomplete="off" placeholder="xapp-…" {{ '' if s.team else 'required' }}></div>
+        <div class="field"><label for="bot">Bot token</label>
+          <input id="bot" name="bot_token" type="password" autocomplete="off" placeholder="xoxb-…" {{ '' if s.team else 'required' }}></div>
+        <button class="btn primary wide">Check and continue</button>
+        <p class="help">The tokens are checked with Slack and saved only on this server, in <code>.env</code> next to the settings.</p>
+      </form>
+
+    {% elif step == 'starter' %}
+      <h1>Choose a starter</h1>
+      <p class="sub">Incident types, severities, roles, runbooks and Slack workflows that work straight away. Adapt any of it later.</p>
+      <form method="post" action="/setup/starter">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        {% for pack, types in packs.items() %}
+        <label class="pack">
+          <input type="radio" name="pack" value="{{ pack }}" {{ 'checked' if s.pack == pack }}>
+          <span>
+            <strong>{{ 'General' if pack == 'general' else 'Security team' }}</strong>
+            <span class="help">{{ 'For engineering and IT: outages, security, data and anything else.' if pack == 'general'
+              else 'Adds security incident types, a Legal role, breach-assessment and materiality forms, and escalation of material incidents to Legal.' }}</span>
+            <span class="types">{% for slug, name in types %}<span class="pill">{{ name }}</span>{% endfor %}</span>
+          </span>
+        </label>
+        {% endfor %}
+        <div class="row between"><a class="btn ghost" href="/setup/slack">Back</a><button class="btn primary">Continue</button></div>
+      </form>
+
+    {% elif step == 'people' %}
+      <h1>Who responds</h1>
+      <p class="sub">For each kind of incident, who should be invited to its channel straight away. The person who declares it is always invited. Leave any of them empty and decide later under <strong>Settings → Incident types</strong>.</p>
+      <form method="post" action="/setup/people">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        {% if s.members and s.members | length <= 12 %}
+        {# A small workspace: one grid, incident types down the side, people across the top. #}
+        <div class="matrix-wrap">
+        <table class="matrix">
+          <thead><tr><th></th>{% for m in s.members %}<th scope="col" title="{{ m.handle and '@' ~ m.handle }}"><span>{{ m.name }}</span></th>{% endfor %}</tr></thead>
+          <tbody>
+          {% for slug, name in types %}
+          <tr><th scope="row">{{ name }}</th>
+            {% for m in s.members %}<td><input type="checkbox" name="invite_{{ slug }}" value="{{ m.id }}" aria-label="Invite {{ m.name }} to {{ name }} incidents" {{ 'checked' if m.id in (s.invites.get(slug) or []) }}></td>{% endfor %}
+          </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+        </div>
+        <details class="by-email" {{ 'open' if emails.values() | select | list }}>
+          <summary>Invite people by email instead (for example, people not yet in Slack)</summary>
+          {% for slug, name in types %}
+          <div class="field"><label for="em_{{ slug }}">{{ name }}</label>
+            <input id="em_{{ slug }}" type="text" name="emails_{{ slug }}" placeholder="name@example.com, …" value="{{ emails.get(slug, '') }}"></div>
+          {% endfor %}
+        </details>
+        {% else %}
+        {% for slug, name in types %}
+        <fieldset class="invitees">
+          <legend>{{ name }}</legend>
+          {% if s.members %}
+          <input type="search" class="filter" data-filter-for="invite_{{ slug }}" placeholder="Search people" aria-label="Search people for {{ name }}">
+          <select id="invite_{{ slug }}" name="invite_{{ slug }}" multiple size="5" aria-label="People invited to {{ name }} incidents">
+            {% for m in s.members %}<option value="{{ m.id }}" {{ 'selected' if m.id in (s.invites.get(slug) or []) }}>{{ m.name }}{% if m.handle %} (@{{ m.handle }}){% endif %}</option>{% endfor %}
+          </select>
+          <div class="help">Hold Ctrl (⌘ on a Mac) to pick several.</div>
+          {% endif %}
+          <input type="text" name="emails_{{ slug }}" placeholder="Or emails, separated by commas"
+                 value="{{ emails.get(slug, '') }}" aria-label="Emails invited to {{ name }} incidents">
+        </fieldset>
+        {% endfor %}
+        {% endif %}
+        <div class="field"><label for="tz">Time zone</label>
+          <select id="tz" name="timezone" data-browser-tz>
+            <option value="UTC" {{ 'selected' if s.timezone == 'UTC' }}>UTC</option>
+            {% for z in zones %}<option value="{{ z }}" {{ 'selected' if s.timezone == z }}>{{ z }}</option>{% endfor %}
+          </select>
+          <div class="help">Used for dates in channel names and in the web UI.</div></div>
+        <div class="row between"><a class="btn ghost" href="/setup/starter">Back</a><button class="btn primary">Continue</button></div>
+      </form>
+
+    {% elif step == 'account' %}
+      <h1>Your account</h1>
+      <p class="sub">The first administrator of the web UI. Add colleagues, or single sign-on, later under Settings.</p>
+      <form method="post" action="/setup/account">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <div class="field"><label for="u">User name</label>
+          <input id="u" name="username" value="{{ username or s.username }}" autocomplete="username" required></div>
+        <div class="field"><label for="p">Password</label>
+          <input id="p" name="password" type="password" autocomplete="new-password" minlength="12" required>
+          <div class="help">At least 12 characters.</div></div>
+        <div class="field"><label for="p2">Password again</label>
+          <input id="p2" name="password2" type="password" autocomplete="new-password" minlength="12" required></div>
+        {% if s.members %}
+        <div class="field"><label for="me">You in Slack</label>
+          <select id="me" name="me">
+            <option value="">Skip</option>
+            {% for m in s.members %}<option value="{{ m.id }}" {{ 'selected' if m.id == (me or s.me) }}>{{ m.name }}{% if m.handle %} (@{{ m.handle }}){% endif %}</option>{% endfor %}
+          </select>
+          <div class="help">FirstResponder sends you a short getting-started message, and links your account to your Slack identity.</div></div>
+        {% endif %}
+        <div class="field"><label for="e">Email <span class="muted">(optional)</span></label>
+          <input id="e" name="email" type="email" value="{{ s.email }}" autocomplete="email"></div>
+        <div class="row between"><a class="btn ghost" href="{{ '/setup/slack' if existing_config else '/setup/people' }}">Back</a><button class="btn primary">Continue</button></div>
+      </form>
+
+    {% elif step == 'review' %}
+      <h1>Review</h1>
+      <p class="sub">FirstResponder will save this and start.</p>
+      <dl class="review">
+        <dt>Slack</dt><dd>{{ s.team or 'Connected' }}</dd>
+        {% if existing_config %}
+        <dt>Settings</dt><dd>Your existing settings file is kept as it is.</dd>
+        {% else %}
+        <dt>Starter</dt><dd>{{ 'General' if s.pack == 'general' else 'Security team' }}</dd>
+        <dt>Invited</dt><dd>
+          {% for slug, name in types %}<div><strong>{{ name }}:</strong>
+            {% set people = s.invites.get(slug) or [] %}
+            {% if people %}{% for p in people %}{{ names.get(p, p) }}{{ ', ' if not loop.last }}{% endfor %}{% else %}<span class="muted">only the person who declares</span>{% endif %}</div>
+          {% endfor %}</dd>
+        <dt>Time zone</dt><dd>{{ s.timezone }}</dd>
+        {% endif %}
+        <dt>Your account</dt><dd>{{ s.username }}{% if s.me %} · {{ names.get(s.me, '') }} in Slack{% endif %}</dd>
+        <dt>Web UI</dt><dd>http://localhost:{{ port }}</dd>
+      </dl>
+      {% for scope, why in s.optional_missing.items() %}<div class="flash warn">Slack permission <code>{{ scope }}</code> is not granted: needed for {{ why }}.</div>{% endfor %}
+      <form method="post" action="/setup/review">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <div class="row between"><a class="btn ghost" href="/setup/account">Back</a><button class="btn primary">Finish setup</button></div>
+      </form>
+
+    {% elif step == 'done' %}
+      <h1>FirstResponder is set up</h1>
+      <ul class="done-list">{% for line in s.finished_lines %}<li>{{ icon('tick', 'sm') }} {{ line[0] | upper }}{{ line[1:] }}</li>{% endfor %}</ul>
+      <div class="flash">FirstResponder is starting. This page moves to <a href="/login">sign in</a> in a few seconds.</div>
+      <p><strong>Try it:</strong> in Slack, type <code>/ir drill</code> for a practice incident (nothing is paged, only you are invited), or <code>/ir</code> for a real one.</p>
+    {% endif %}
+    </div>
+  </section>
+</div>
+</body>
+</html>

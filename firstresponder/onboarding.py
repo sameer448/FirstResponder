@@ -130,10 +130,21 @@ def update_env(path: Path, values: dict[str, str]) -> None:
         pass
 
 
-def install_starter(pack: str, config_path: Path, *, timezone: str = "", invite: list[str] = (),
-                    docker: bool = False, force: bool = False) -> list[str]:
-    """Write the starter settings and workflows. Never overwrites a file unless
-    force (the settings file only); returns what it did, for the person running it."""
+def starter_types(pack: str) -> list[tuple[str, str]]:
+    """(slug, name) of the incident types a starter pack defines, in order."""
+    import yaml
+
+    from .naming import slugify
+
+    raw = yaml.safe_load((STARTER_DIR / pack / "firstresponder.yaml").read_text(encoding="utf-8"))
+    return [(slugify(str(key)), str(value.get("name") or key)) for key, value in raw["incident_types"].items()]
+
+
+def install_starter(pack: str, config_path: Path, *, timezone: str = "", invites: dict | None = None,
+                    port: int | None = None, docker: bool = False, force: bool = False) -> list[str]:
+    """Write the starter settings and workflows. invites: incident type slug ->
+    the people invited to that kind of incident (Slack IDs or emails). Never
+    overwrites a file unless force (the settings file only); returns what it did."""
     from ruamel.yaml import YAML
 
     if pack not in PACKS:
@@ -150,11 +161,16 @@ def install_starter(pack: str, config_path: Path, *, timezone: str = "", invite:
         doc = yaml.load((source / "firstresponder.yaml").read_text(encoding="utf-8"))
         if timezone:
             doc["channel"]["timezone"] = timezone
-        if invite:
-            for itype in doc["incident_types"].values():
-                itype["invite_users"] = list(invite)
+        from .naming import slugify
+
+        for key, itype in doc["incident_types"].items():
+            chosen = (invites or {}).get(slugify(str(key)))
+            if chosen:
+                itype["invite_users"] = list(dict.fromkeys(chosen))
         if docker:
             doc["api"]["host"] = "0.0.0.0"
+        if port:
+            doc["api"]["port"] = int(port)
         with config_path.open("w", encoding="utf-8", newline="\n") as fh:
             yaml.dump(doc, fh)
         done.append(f"wrote {config_path} (the {pack} starter)")
@@ -169,6 +185,84 @@ def install_starter(pack: str, config_path: Path, *, timezone: str = "", invite:
     if added:
         done.append(f"added {len(added)} workflow file(s) to {workflows}")
     return done
+
+
+def slack_members(client_factory: Callable, bot_token: str, limit: int = 2000) -> list[dict]:
+    """People in the workspace, for pickers: [{id, name, handle}], sorted by name.
+    Leaves out bots, Slackbot, deactivated accounts and guests' duplicates."""
+    members, cursor = [], None
+    client = client_factory(bot_token)
+    while len(members) < limit:
+        try:
+            page = client.users_list(limit=200, cursor=cursor) if cursor else client.users_list(limit=200)
+        except Exception:
+            break
+        for m in page.get("members") or []:
+            if m.get("deleted") or m.get("is_bot") or m.get("id") == "USLACKBOT" or m.get("is_app_user"):
+                continue
+            profile = m.get("profile") or {}
+            name = profile.get("real_name") or m.get("real_name") or m.get("name") or m["id"]
+            handle = str(m.get("name") or "")
+            members.append({"id": m["id"], "name": str(name),
+                            "handle": handle if handle.lower() != str(name).lower() else ""})
+        cursor = (page.get("response_metadata") or {}).get("next_cursor")
+        if not cursor:
+            break
+    return sorted(members, key=lambda x: x["name"].lower())[:limit]
+
+
+def write_secrets(config_path: Path, *, bot_token: str, app_token: str, postgres: bool = False) -> str | None:
+    """Save the tokens (and, for the Postgres container, a database password) in
+    .env next to the settings. Returns the DATABASE_URL it wrote, if any."""
+    values = {"SLACK_BOT_TOKEN": bot_token, "SLACK_APP_TOKEN": app_token}
+    database_url = None
+    if postgres:
+        # The Postgres container reads only its own file, so it never sees the Slack tokens.
+        db_password = secrets.token_hex(24)
+        database_url = f"postgresql+psycopg://firstresponder:{db_password}@db/firstresponder"
+        values["DATABASE_URL"] = database_url
+        update_env(config_path.parent / "postgres.env", {"POSTGRES_PASSWORD": db_password})
+    update_env(config_path.parent / ".env", values)
+    return database_url
+
+
+def create_admin(repo, *, username: str, password: str, email: str = "", slack_user_id: str | None = None, now):
+    """The first web UI account. Raises web.auth.AuthError for a bad name or password."""
+    from .web import auth
+
+    user = auth.create_user(repo, username, password, "admin", now=now)
+    if email or slack_user_id:
+        repo.update_user(user.id, email=email or None, slack_user_id=slack_user_id)
+    return user
+
+
+def send_welcome(client_factory: Callable, bot_token: str, slack_user_id: str, **text_args) -> str | None:
+    """DM the welcome guide. Returns an error to show, or None."""
+    try:
+        client_factory(bot_token).chat_postMessage(channel=slack_user_id, text=welcome_text(**text_args))
+        return None
+    except Exception as exc:
+        return _slack_error(exc)
+
+
+def free_port(host: str, start: int, tries: int = 20) -> int:
+    """start, or the next port that nothing is listening on."""
+    import socket
+
+    probe = "127.0.0.1" if host in ("0.0.0.0", "") else host
+    for port in range(start, start + tries):
+        # Something answering here? (On Windows a bind can succeed even then.)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.3)
+            if sock.connect_ex((probe, port)) == 0:
+                continue
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind((host if host != "0.0.0.0" else "", port))
+                return port
+            except OSError:
+                continue
+    return start
 
 
 # ---- secrets the settings refer to -------------------------------------------------------------------
@@ -224,7 +318,6 @@ class SetupOptions:
     app_token: str | None = None
     email: str | None = None
     timezone: str | None = None
-    invite: list[str] | None = None
     postgres: bool = False
     force: bool = False
     interactive: bool = True
@@ -301,30 +394,14 @@ def run_setup(opts: SetupOptions, *, ask: Callable[[str], str], ask_secret: Call
     except Exception:
         out(f"  · Unknown time zone {zone!r}; using UTC.")
         zone = "UTC"
-    invite = opts.invite
-    if invite is None:
-        raw = question("Who should be invited to every incident? Emails, separated by commas (Enter for nobody "
-                       "but the person declaring)")
-        invite = [e.strip().lower() for e in raw.split(",") if e.strip()]
-    bad = [e for e in invite if not _EMAIL.match(e)]
-    if bad:
-        out(f"  · Not email addresses, left out: {', '.join(bad)}")
-        invite = [e for e in invite if e not in bad]
-
     # 4. Files
-    for line in install_starter(pack, opts.config_path, timezone=zone or "UTC", invite=invite, docker=docker,
-                                force=opts.force):
+    for line in install_starter(pack, opts.config_path, timezone=zone or "UTC", docker=docker, force=opts.force):
         out(f"  ✓ {line[0].upper() + line[1:]}")
-    secrets_to_write = {"SLACK_BOT_TOKEN": bot, "SLACK_APP_TOKEN": app}
-    database_url = env.get("DATABASE_URL") or default_database_url(env)
-    if opts.postgres:
-        # The Postgres container reads only its own file, so it never sees the Slack tokens.
-        db_password = secrets.token_hex(24)
-        database_url = f"postgresql+psycopg://firstresponder:{db_password}@db/firstresponder"
-        secrets_to_write["DATABASE_URL"] = database_url
-        update_env(opts.config_path.parent / "postgres.env", {"POSTGRES_PASSWORD": db_password})
+    out("  · Who is invited to each kind of incident: set it per incident type under Settings in the web UI, "
+        "or invite_users in the settings file.")
+    database_url = write_secrets(opts.config_path, bot_token=bot, app_token=app, postgres=opts.postgres) \
+        or env.get("DATABASE_URL") or default_database_url(env)
     env_path = opts.config_path.parent / ".env"
-    update_env(env_path, secrets_to_write)
     out(f"  ✓ Saved the tokens{' and the database address' if opts.postgres else ''} in {env_path} "
         "(keep it out of version control)")
 
@@ -340,14 +417,10 @@ def run_setup(opts: SetupOptions, *, ask: Callable[[str], str], ask_secret: Call
         if repo.users():
             out("  ✓ Database ready; web UI accounts already exist, none added.")
         else:
-            from .web import auth
-
             username = _username(email)
             password = secrets.token_urlsafe(15)
-            user = auth.create_user(repo, username, password, "admin", now=now)
             slack_id = _lookup(client_factory, bot, email) if email and not opts.skip_slack_check else None
-            if email or slack_id:
-                repo.update_user(user.id, email=email or None, slack_user_id=slack_id)
+            create_admin(repo, username=username, password=password, email=email, slack_user_id=slack_id, now=now)
             out(f"  ✓ Database ready; created web UI admin '{username}'.")
     except _Deferred:
         out("  · Postgres starts with FirstResponder; create the web UI admin after the first start (below).")
@@ -361,14 +434,10 @@ def run_setup(opts: SetupOptions, *, ask: Callable[[str], str], ask_secret: Call
     if email and not opts.skip_slack_check:
         slack_id = _lookup(client_factory, bot, email)
         if slack_id:
-            try:
-                client_factory(bot).chat_postMessage(
-                    channel=slack_id, text=welcome_text(command=config.slash_command, team=check.team,
-                                                        web_url=web_url, username=username,
-                                                        config_path=opts.config_path, pack=pack))
-                out("  ✓ Sent you a welcome message in Slack.")
-            except Exception as exc:
-                out(f"  · Could not send the welcome message ({_slack_error(exc)}).")
+            problem = send_welcome(client_factory, bot, slack_id, command=config.slash_command, team=check.team,
+                                   web_url=web_url, username=username, config_path=opts.config_path, pack=pack)
+            out("  ✓ Sent you a welcome message in Slack." if problem is None
+                else f"  · Could not send the welcome message ({problem}).")
         else:
             out(f"  · No Slack user with the email {email}; no welcome message.")
 

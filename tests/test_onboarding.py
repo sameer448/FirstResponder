@@ -109,11 +109,15 @@ class FilesTest(unittest.TestCase):
 
     def test_install_writes_the_starter_with_answers_and_keeps_comments(self):
         path = self.dir / "firstresponder.yaml"
-        done = install_starter("general", path, timezone="Europe/Berlin", invite=["oncall@acme.test"], docker=True)
+        done = install_starter("general", path, timezone="Europe/Berlin", invites={"security": ["oncall@acme.test",
+                               "U0SEC1"], "outage": ["U0OPS1"]}, docker=True, port=8790)
         self.assertEqual(len(done), 2)
         config = load_config(str(path))
         self.assertEqual(config.timezone, "Europe/Berlin")
-        self.assertTrue(all(t.invite_users == ("oncall@acme.test",) for t in config.incident_types))
+        invited = {t.slug: t.invite_users for t in config.incident_types}
+        self.assertEqual(invited, {"outage": ("U0OPS1",), "security": ("oncall@acme.test", "U0SEC1"), "data": (),
+                                   "other": ()})            # per incident type; the rest stay empty
+        self.assertEqual(config.api.port, 8790)
         self.assertEqual(config.api.host, "0.0.0.0")
         self.assertIn("# FirstResponder settings", path.read_text(encoding="utf-8"))
         self.assertTrue((self.dir / "workflows" / "sev1-heads-up.yaml").exists())
@@ -189,7 +193,7 @@ class SetupTest(unittest.TestCase):
 
     def test_non_interactive_setup_gets_everything_ready(self):
         code = self.setup_run(pack="security", bot_token=GOOD_BOT, app_token=GOOD_APP, email="Sam@Acme.test",
-                              timezone="America/New_York", invite=["oncall@acme.test"], interactive=False)
+                              timezone="America/New_York", interactive=False)
         self.assertEqual(code, 0, "\n".join(self.out))
         config = load_config(str(self.config_path))
         self.assertEqual(config.identifier_prefix, "SEC")
@@ -210,7 +214,7 @@ class SetupTest(unittest.TestCase):
         self.assertIn("http://127.0.0.1:8080", welcome["text"])
 
     def test_interactive_setup_asks_and_retries_bad_tokens(self):
-        code = self.setup_run(answers=["general", "", "", ""], secrets=["xoxb-bad", GOOD_APP, GOOD_BOT, GOOD_APP])
+        code = self.setup_run(answers=["general", "", ""], secrets=["xoxb-bad", GOOD_APP, GOOD_BOT, GOOD_APP])
         self.assertEqual(code, 0, "\n".join(self.out))
         output = "\n".join(self.out)
         self.assertIn("api.slack.com/apps?new_app=1&manifest_json=", output)
@@ -225,7 +229,7 @@ class SetupTest(unittest.TestCase):
         self.assertFalse((self.dir / ".env").exists())
 
     def test_postgres_writes_separate_secrets_and_defers_the_login(self):
-        code = self.setup_run(pack="general", bot_token=GOOD_BOT, app_token=GOOD_APP, email="", invite=[],
+        code = self.setup_run(pack="general", bot_token=GOOD_BOT, app_token=GOOD_APP, email="",
                               postgres=True, interactive=False, env={"FIRSTRESPONDER_IN_DOCKER": "1"})
         self.assertEqual(code, 0, "\n".join(self.out))
         env = (self.dir / ".env").read_text(encoding="utf-8")
@@ -291,7 +295,7 @@ class DoctorTest(unittest.TestCase):
 
 
 class RunWithoutSetupTest(unittest.TestCase):
-    def test_run_without_tokens_points_to_setup_and_writes_nothing(self):
+    def test_run_without_tokens_opens_the_setup_wizard_and_writes_nothing(self):
         from firstresponder.__main__ import main
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -301,9 +305,22 @@ class RunWithoutSetupTest(unittest.TestCase):
             # Never read a real .env (it would hold real tokens and start a real bot).
             with mock.patch.dict(os.environ, env, clear=True), \
                     mock.patch("firstresponder.__main__.load_dotenv"), \
-                    self.assertRaisesRegex(SystemExit, "Run `python -m firstresponder setup`"):
+                    mock.patch("firstresponder.web.setup_wizard.serve_setup",
+                               side_effect=SystemExit("wizard")) as wizard, \
+                    self.assertRaisesRegex(SystemExit, "wizard"):
                 main(["run"])
+            wizard.assert_called_once()
+            self.assertEqual(wizard.call_args.args[0], path)
             self.assertFalse(path.exists())
+
+    def test_a_port_in_use_is_skipped(self):
+        import socket
+
+        with socket.socket() as busy:
+            busy.bind(("127.0.0.1", 0))
+            busy.listen(1)
+            taken = busy.getsockname()[1]
+            self.assertNotEqual(onboarding.free_port("127.0.0.1", taken), taken)
 
 
 class DrillTest(unittest.TestCase):

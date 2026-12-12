@@ -460,6 +460,26 @@ runs), so a restart neither repeats nor skips anything.
   (read only), web UI accounts, SSO and `public_url`, and `api.host`. It
   exits 1 on any FAIL.
 
+- **Browser setup (`web/setup_wizard.py`):** `cmd_run` calls `serve_setup`
+  when the Slack tokens are missing.
+  - It serves a separate small FastAPI app on the settings' address (or
+    127.0.0.1:8080, or the next free port; 0.0.0.0 in Docker), with the same
+    CSP.
+  - The one-time setup code is printed on start (`setup_code()`, 8
+    characters without look-alikes). Ten wrong codes lock the page until a
+    restart. A correct code sets a `SameSite=Strict` session cookie, and
+    every POST also carries a CSRF token.
+  - Steps: Slack (`check_slack`, then `slack_members` from `users.list`),
+    starter, people per incident type (a grid for 12 members or fewer,
+    otherwise searchable lists, plus emails), account (password rules from
+    `web/auth.py`), review.
+  - Finishing calls `install_starter` (with `invites` and the port),
+    `write_secrets`, `create_admin` and `send_welcome`, then stops the setup
+    server. `cmd_run` loads the new `.env` and starts as usual on the same
+    port, and the page's meta refresh lands on `/login`.
+  - With an existing settings file, the starter and people steps are
+    skipped and the file is kept.
+
 ### 5.9 Webhooks (`webhooks.py`)
 - **Sending:** the dispatcher sends due `pending` deliveries as a POST of the
   event JSON.

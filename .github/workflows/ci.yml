@@ -76,6 +76,15 @@ jobs:
           cat doctor.log
           test "$code" = "1"
           grep -q "Run: python -m firstresponder setup" doctor.log
+      - name: Started without setup, it serves the setup page
+        run: |
+          mkdir -p wizard-cfg && chmod 777 wizard-cfg
+          docker run -d --name wizard -p 127.0.0.1:8080:8080 -v "$PWD/wizard-cfg:/config" firstresponder:ci
+          for i in $(seq 1 30); do curl -fs http://127.0.0.1:8080/healthz && break; sleep 1; done
+          curl -fs http://127.0.0.1:8080/healthz | grep -q '"setup":true'
+          curl -fs http://127.0.0.1:8080/setup | grep -q "Setup code"
+          docker logs wizard 2>&1 | grep -E "Setup code: [A-Z0-9]{4}-[A-Z0-9]{4}"
+          docker rm -f wizard
       - name: The starter settings load inside the image
         run: |
           docker run --rm -e FIRSTRESPONDER_CONFIG=/app/firstresponder/starter/security/firstresponder.yaml \

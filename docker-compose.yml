@@ -1,7 +1,7 @@
 # Quick start (SQLite, nothing to edit):
 #   mkdir config
-#   docker compose run --rm firstresponder python -m firstresponder setup
 #   docker compose up -d
+#   docker compose logs firstresponder   # the setup page's address and one-time code
 # Production with Postgres: see docker-compose.postgres.yml.
 services:
   firstresponder:
