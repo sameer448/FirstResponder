@@ -61,6 +61,7 @@ class IncidentService:
         self.events = events
         self.retros = None      # retros.RetroFlow, set at start-up
         self.assistant = None   # ai.Assistant, set at start-up
+        self.forms = None       # customforms.FormsFlow, set at start-up
 
     def _publish(self, event_type: str, inc: Incident, actor: str | None, data: dict | None = None) -> None:
         if self.events is None:
@@ -228,6 +229,7 @@ class IncidentService:
             status_emoji=self.config.status_emoji(inc.status_slug), created_at=inc.created_at,
             tasks=self.repo.task_counts(inc.id), update_count=inc.update_count or 0, web_url=self.web_url(inc),
             private=bool(inc.is_private), catch_up=self.config.ai.has("catch_up"),
+            forms=any(f.applies(inc) for f in self.config.forms),
         )
 
     def web_url(self, inc: Incident) -> str | None:

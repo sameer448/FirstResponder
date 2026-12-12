@@ -10,7 +10,8 @@ from slack_bolt import App
 
 from . import forms
 from . import retros
-from .commands import handle_button, handle_command, handle_form_change, handle_retro_action, handle_submission
+from .commands import (FORM_VIEW, handle_button, handle_command, handle_form_action, handle_form_change,
+                       handle_retro_action, handle_submission)
 from .config import Config
 from .service import IncidentService
 
@@ -69,8 +70,18 @@ def build_app(*, bolt: App, config: Config, service: IncidentService, engine=Non
         except Exception:
             log.exception("Retrospective button %s failed", action.get("action_id"))
 
+    @bolt.action("fr_form_open")
+    def on_form_open(ack, body, action, client):
+        ack()
+        try:
+            handle_form_action(action.get("value", ""), user_id=body["user"]["id"],
+                               channel_id=(body.get("channel") or {}).get("id", ""), trigger_id=body["trigger_id"],
+                               client=client, service=service)
+        except Exception:
+            log.exception("Opening a form failed")
+
     for callback_id in (forms.DECLARE, forms.UPDATE, forms.RESOLVE, forms.ROLES, forms.NOTE, forms.TASKS,
-                        retros.SKIP_VIEW, retros.ANSWER_VIEW, retros.FOLLOW_UPS_VIEW):
+                        retros.SKIP_VIEW, retros.ANSWER_VIEW, retros.FOLLOW_UPS_VIEW, FORM_VIEW):
         @bolt.view(callback_id)
         def on_submit(ack, body, view, client):
             user_id = body["user"]["id"]

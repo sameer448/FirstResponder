@@ -55,6 +55,10 @@ EVENT_DATA = {
     ev.RETRO_STARTED: {"retro_id": 1, "automatic": False, "due_at": _ISO},
     ev.RETRO_SKIPPED: {"retro_id": 1, "reason": "Sample reason"},
     ev.RETRO_COMPLETED: {"retro_id": 1, "responses": 2, "follow_ups": [1, 2]},
+    ev.FORM_REQUESTED: {"form": "sample-form", "title": "Sample form", "request_id": 1, "assignee": SAMPLE_USER,
+                        "due_at": _ISO},
+    ev.FORM_SUBMITTED: {"form": "sample-form", "title": "Sample form", "submission_id": 1, "request_id": None,
+                        "answers": {}},
     MANUAL: {}, SCHEDULE: {},
 }
 

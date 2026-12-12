@@ -95,6 +95,57 @@ custom_fields:
     name: Jira issue
     type: text
     forms: [update, resolve]
+  # Collected by the custom forms below rather than on every update.
+  - slug: data_categories
+    name: Data categories
+    type: multi_select
+    options: [Personal data, Payment data, Health data, Credentials, Source code]
+    forms: [update]
+  - slug: material
+    name: Material incident
+    type: select
+    options: ["Yes", "No", Not yet determined]
+    forms: [update]
+  - slug: materiality_rationale
+    name: Why
+    type: textarea
+    forms: [update]
+  - slug: handover_notes
+    name: What the next lead needs to know
+    type: textarea
+    forms: [update]
+
+# Custom forms: named sets of custom fields filled in at any point of an incident,
+# from the card's menu, "/ir form <id>", or a request (workflow step incident.request_form).
+# Answers are saved to the incident's fields and timeline; form.submitted fires.
+forms:
+  - id: breach-assessment
+    title: Breach assessment          # at most 24 characters
+    description: Fill in as soon as the scope is known; Legal uses it for notification decisions.
+    sections:
+      - {title: Scope, fields: [data_categories, records_exposed, customers_affected]}
+      - {title: Notification, fields: [regulator_notified]}
+    required: [data_categories]
+    show_when: {incident_types: [data_breach, security]}
+  - id: materiality
+    title: Materiality decision
+    description: Record the decision and its reasoning. SEC Form 8-K Item 1.05 runs from this decision.
+    fields: [material, materiality_rationale]
+    required: [material, materiality_rationale]
+    show_when: {severities: [sev1, sev2]}
+    available: open
+  - id: handover
+    title: Lead handover
+    fields: [handover_notes]
+    required: [handover_notes]
+    available: open
+
+# Optional: sections and hidden inputs on the built-in forms.
+# form_layout:
+#   declare:
+#     hide: [next_steps]                     # summary, current_status, next_steps can be hidden
+#     sections:
+#       - {title: What happened, fields: [attack_vector, affected_systems]}
 
 # Folder of workflow YAML files, relative to this file (see README "Workflows"
 # and examples/workflows/).

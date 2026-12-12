@@ -10,7 +10,7 @@
 {% set done = tasks | selectattr('is_done') | list | length %}
 {% set kind_icons = {'declared': 'alert', 'update': 'update', 'lead': 'lead', 'roles': 'roles', 'note': 'note',
                      'field': 'pencil', 'task': 'tasks', 'task_done': 'tick', 'resolved': 'flag', 'error': 'error',
-                     'overdue': 'hourglass', 'alert': 'bell', 'retro': 'doc'} %}
+                     'overdue': 'hourglass', 'alert': 'bell', 'retro': 'doc', 'form': 'tasks'} %}
 <section class="inc-band">
   <div class="top">
     <div>
@@ -28,7 +28,7 @@
     <div>Follow-ups<strong>{{ done }} / {{ tasks | length }} done</strong></div>
   </div>
   <nav class="tabs">
-    {% for key, label, n in [('overview', 'Overview', None), ('timeline', 'Timeline', timeline | length), ('tasks', 'Follow-ups', tasks | length), ('workflows', 'Workflow runs', runs | length), ('retro', 'Retrospective', None)] %}
+    {% for key, label, n in [('overview', 'Overview', None), ('timeline', 'Timeline', timeline | length), ('tasks', 'Follow-ups', tasks | length), ('workflows', 'Workflow runs', runs | length)] + ([('forms', 'Forms', None)] if config.forms else []) + [('retro', 'Retrospective', None)] %}
     <a href="?tab={{ key }}" class="{{ 'on' if tab == key }}">{{ label }}{% if n %} <span class="n">{{ n }}</span>{% endif %}</a>
     {% endfor %}
   </nav>
@@ -134,6 +134,35 @@
       {% else %}<div class="empty">No workflow has run on this incident.</div>{% endif %}
     </div>
 
+  {% elif tab == 'forms' %}
+    <div class="card flush">
+      <div class="card-head"><h2>Forms for this incident</h2><span class="meta">Fill them in from Slack: <code>{{ config.slash_command }} form</code></span></div>
+      {% for f in forms_applicable %}
+      <div class="task"><div class="title">{{ f.title }}<div class="small muted">{{ f.description }}</div></div>
+        <code class="small">{{ config.slash_command }} form {{ f.id }}</code></div>
+      {% else %}<div class="empty">No forms apply to this incident.</div>{% endfor %}
+    </div>
+    {% if form_requests %}
+    <div class="card flush">
+      <div class="card-head"><h2>Requests</h2></div>
+      <table>
+        <thead><tr><th>Form</th><th>Asked</th><th>Due</th><th>Status</th></tr></thead>
+        <tbody>
+        {% for r, title in form_requests %}
+        <tr><td>{{ title }}</td><td>{{ person(r.assignee) }}</td>
+          <td class="nowrap">{{ r.due_at | local if r.due_at else '–' }}</td>
+          <td>{% if r.fulfilled_at %}<span class="pill ok">Submitted {{ r.fulfilled_at | ago }}</span>{% elif r.due_at and r.due_at < now %}<span class="pill warn">Overdue</span>{% else %}<span class="pill">Waiting</span>{% endif %}</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+    {% for s, title, answers in form_submissions %}
+    <div class="card">
+      <h2>{{ title }} <span class="meta small muted">{{ s.user_id | person }} · {{ s.submitted_at | local }}</span></h2>
+      <dl class="kv">{% for name, value in answers %}<dt>{{ name }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>
+    </div>
+    {% endfor %}
   {% elif tab == 'retro' %}
     {% if retro_row %}
     <div class="card flush">

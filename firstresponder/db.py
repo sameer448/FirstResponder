@@ -249,6 +249,44 @@ class RetroResponse(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class FormRequest(Base):
+    """Someone was asked to fill in a custom form (by a workflow or a person)."""
+
+    __tablename__ = "form_requests"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    incident_id: Mapped[int] = mapped_column(ForeignKey("incidents.id"), index=True)
+    form_id: Mapped[str] = mapped_column(String(64))
+    assignee: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    requested_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    note: Mapped[str] = mapped_column(Text, default="")
+    due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    message_ts: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    reminded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    fulfilled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    fulfilled_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class FormSubmission(Base):
+    __tablename__ = "form_submissions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    incident_id: Mapped[int] = mapped_column(ForeignKey("incidents.id"), index=True)
+    form_id: Mapped[str] = mapped_column(String(64))
+    user_id: Mapped[str] = mapped_column(String(64))
+    answers: Mapped[dict] = mapped_column(JSON, default=dict)
+    request_id: Mapped[int | None] = mapped_column(ForeignKey("form_requests.id"), nullable=True)
+    submitted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+def _fix_dates(row, *attrs):
+    if row is not None:
+        for attr in attrs:
+            setattr(row, attr, _utc(getattr(row, attr)))
+    return row
+
+
 def _fix_retro(r):
     if r is not None:
         for attr in ("started_at", "due_at", "reminded_at", "closed_at", "created_at"):
@@ -756,3 +794,51 @@ class Repository:
         for r in rows:
             r.updated_at = _utc(r.updated_at)
         return rows
+
+    # ---- custom forms ------------------------------------------------------------------------
+
+    _REQ_DATES = ("due_at", "reminded_at", "fulfilled_at", "created_at")
+
+    def add_form_request(self, **fields) -> FormRequest:
+        with self._session.begin() as s:
+            r = FormRequest(**fields)
+            s.add(r)
+            s.flush()
+            s.refresh(r)
+        return _fix_dates(r, *self._REQ_DATES)
+
+    def form_request(self, request_id: int) -> FormRequest | None:
+        with self._session() as s:
+            return _fix_dates(s.get(FormRequest, request_id), *self._REQ_DATES)
+
+    def update_form_request(self, request_id: int, **fields) -> FormRequest:
+        with self._session.begin() as s:
+            r = s.get(FormRequest, request_id)
+            for key, value in fields.items():
+                setattr(r, key, value)
+            s.flush()
+            s.refresh(r)
+        return _fix_dates(r, *self._REQ_DATES)
+
+    def form_requests(self, incident_id: int | None = None, *, open_only: bool = False) -> list[FormRequest]:
+        query = select(FormRequest).order_by(FormRequest.id)
+        if incident_id is not None:
+            query = query.where(FormRequest.incident_id == incident_id)
+        if open_only:
+            query = query.where(FormRequest.fulfilled_at.is_(None))
+        with self._session() as s:
+            return [_fix_dates(r, *self._REQ_DATES) for r in s.scalars(query).all()]
+
+    def add_form_submission(self, **fields) -> FormSubmission:
+        with self._session.begin() as s:
+            sub = FormSubmission(**fields)
+            s.add(sub)
+            s.flush()
+            s.refresh(sub)
+        return _fix_dates(sub, "submitted_at")
+
+    def form_submissions(self, incident_id: int) -> list[FormSubmission]:
+        with self._session() as s:
+            rows = list(s.scalars(select(FormSubmission).where(FormSubmission.incident_id == incident_id)
+                                  .order_by(FormSubmission.id)).all())
+        return [_fix_dates(r, "submitted_at") for r in rows]

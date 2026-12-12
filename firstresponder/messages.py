@@ -121,7 +121,7 @@ def _overflow(incident_id: int, items: list[tuple[str, str]], links: list[tuple[
 
 
 def incident_buttons(incident_id: int, *, zoom_url: str | None = None, web_url: str | None = None,
-                     catch_up: bool = False) -> dict:
+                     catch_up: bool = False, forms: bool = False) -> dict:
     v = str(incident_id)
     elements = [
         _button(":mega: Post update", BTN_UPDATE, v, "primary"),
@@ -133,7 +133,8 @@ def incident_buttons(incident_id: int, *, zoom_url: str | None = None, web_url: 
         elements.append(_button(":video_camera: Join bridge", BTN_LINK, v, url=zoom_url))
     elements.append(_button(":white_check_mark: Resolve", BTN_RESOLVE, v, "danger"))
     links = [(":globe_with_meridians: Open in web UI", web_url)] if web_url else []
-    items = [(":scroll: Timeline", "timeline")] + ([(":sparkles: Catch me up", "catchup")] if catch_up else [])
+    items = [(":scroll: Timeline", "timeline")] + ([(":clipboard: Forms", "forms")] if forms else []) \
+        + ([(":sparkles: Catch me up", "catchup")] if catch_up else [])
     elements.append(_overflow(incident_id, items, links))
     return {"type": "actions", "block_id": ACTIONS_BLOCK, "elements": elements}
 
@@ -145,7 +146,7 @@ def kickoff_message(*, incident_id, identifier, name, type_name, severity_name, 
                     roles=(), resolved_after: str | None = None, details=(), severity_emoji: str = ":red_circle:",
                     status_emoji: str = ":mag:", created_at: datetime | None = None, tasks: tuple[int, int] = (0, 0),
                     update_count: int = 0, web_url: str | None = None,
-                    private: bool = False, catch_up: bool = False) -> tuple[str, list[dict]]:
+                    private: bool = False, catch_up: bool = False, forms: bool = False) -> tuple[str, list[dict]]:
     """The pinned message at the top of the incident channel. It is edited in
     place after every update, role change and task change, so it always shows
     the current state."""
@@ -181,7 +182,8 @@ def kickoff_message(*, incident_id, identifier, name, type_name, severity_name, 
         stats.append(f":video_camera: <{zoom_url}|Bridge>")
     blocks += [_context(*stats), _divider()]
     if not resolved:
-        blocks.append(incident_buttons(incident_id, zoom_url=zoom_url, web_url=web_url, catch_up=catch_up))
+        blocks.append(incident_buttons(incident_id, zoom_url=zoom_url, web_url=web_url, catch_up=catch_up,
+                                       forms=forms))
         blocks.append(_context(f":bulb: Every button also works as a command: `{command} help`"))
     elif web_url:
         blocks.append(_context(f":globe_with_meridians: <{web_url}|Timeline, tasks and retrospective>"))
@@ -292,7 +294,7 @@ def announce_resolved_text(identifier: str, took: timedelta) -> str:
 TIMELINE_ICONS = {
     "declared": ":rotating_light:", "update": ":mega:", "lead": ":crown:", "roles": ":busts_in_silhouette:",
     "note": ":memo:", "field": ":pencil2:", "task": ":ballot_box_with_check:", "task_done": ":white_check_mark:",
-    "resolved": ":checkered_flag:", "error": ":warning:", "overdue": ":hourglass:", "alert": ":bell:", "retro": ":mag:",
+    "resolved": ":checkered_flag:", "error": ":warning:", "overdue": ":hourglass:", "alert": ":bell:", "retro": ":mag:", "form": ":clipboard:",
 }
 
 
@@ -365,6 +367,7 @@ def help_text(command: str) -> str:
         f":ballot_box_with_check: `{command} tasks`: see and tick off tasks",
         f":memo: `{command} note <text>`: add a note to the timeline",
         f":mag: `{command} retro`: start the retrospective, or add your answers to it",
+        f":clipboard: `{command} form [name]`: list the forms for this incident, or open one",
         f":sparkles: `{command} summary`: catch up on the incident (when AI assistance is on; only you see it)",
         f":scroll: `{command} timeline`: show the timeline (only you see it)",
         f":white_check_mark: `{command} resolve`: resolve the incident",

@@ -86,17 +86,27 @@ def _field_blocks(config: Config, form: str, type_slug, severity_slug, prefill: 
                   answers: dict | None = None) -> list[dict]:
     """prefill: values to show in the inputs. answers: values that decide which
     fields show (the answers on the open form, when redrawing it)."""
+    from .customforms import section_blocks
+
     defs = fields.fields_for(config.custom_fields, form, type_slug, severity_slug,
                              prefill if answers is None else answers)
     redraw = fields.controllers(config.custom_fields)
-    return [fields.input_block(f, form, prefill.get(f.slug), redraws=f.slug in redraw) for f in defs]
+    return section_blocks(config.layout(form).sections, defs,
+                          lambda f: fields.input_block(f, form, prefill.get(f.slug), redraws=f.slug in redraw))
+
+
+def _shown(config: Config, form: str, blocks: list) -> list:
+    """Leave out the built-in inputs form_layout hides."""
+    hidden = {"summary": B_SUMMARY, "current_status": B_CURRENT, "next_steps": B_NEXT}
+    drop = {hidden[h] for h in config.layout(form).hide}
+    return [b for b in blocks if b.get("block_id") not in drop]
 
 
 def build_declare(config: Config, *, type_slug: str | None, next_update_default: datetime,
                   severity_slug: str | None = None, answers: dict | None = None) -> dict:
     severity_slug = severity_slug or config.severities[len(config.severities) // 2].slug
     live = config.has_conditional_fields
-    return _modal(DECLARE, "Declare an incident", "Declare", [
+    return _modal(DECLARE, "Declare an incident", "Declare", _shown(config, "declare", [
         _input(B_NAME, "Incident name", _text(max_length=100)),
         _input(B_SUMMARY, "Summary", _text(multiline=True)),
         _dispatching(_input(B_TYPE, "Incident type", _select(config.incident_types, type_slug)), live),
@@ -107,13 +117,13 @@ def build_declare(config: Config, *, type_slug: str | None, next_update_default:
         *_field_blocks(config, "declare", type_slug, severity_slug, {}, answers or {}),
         _input(B_PRIVATE, "Visibility", {"type": "checkboxes", "options": [PRIVATE_OPTION]}, optional=True,
                hint="Private incidents stay off the dashboard, announcements, webhooks and most API keys."),
-    ])
+    ]))
 
 
 def build_update(config: Config, inc: Incident, *, next_update_default: datetime,
                  severity_slug: str | None = None, answers: dict | None = None) -> dict:
     severity_slug = severity_slug or inc.severity_slug
-    return _modal(UPDATE, "Post an update", "Post update", [
+    return _modal(UPDATE, "Post an update", "Post update", _shown(config, "update", [
         _input(B_STATUS, "Status", _select(config.statuses, inc.status_slug)),
         _dispatching(_input(B_SEVERITY, "Severity", _select(config.severities, severity_slug)),
                      config.has_conditional_fields),
@@ -121,7 +131,7 @@ def build_update(config: Config, inc: Incident, *, next_update_default: datetime
         _input(B_NEXT, "Next steps", _text(multiline=True, initial=inc.next_steps), hint="One point per line."),
         _input(B_UPDATE, "Next update", _when(next_update_default)),
         *_field_blocks(config, "update", inc.type_slug, severity_slug, inc.custom_fields or {}, answers),
-    ], metadata=str(inc.id))
+    ]), metadata=str(inc.id))
 
 
 def build_resolve(config: Config, inc: Incident, *, answers: dict | None = None) -> dict:
@@ -341,7 +351,10 @@ def parse_update(values: dict, config: Config, now: datetime, inc: Incident) -> 
         errors.update(field_errors)
     if errors:
         return None, errors
-    return Update(v.choice(B_STATUS), v.choice(B_SEVERITY), v.text(B_CURRENT), v.text(B_NEXT), when, changes), {}
+    # inputs hidden by form_layout keep the incident's current text
+    current = v.text(B_CURRENT) if B_CURRENT in values else inc.current_status
+    next_steps = v.text(B_NEXT) if B_NEXT in values else inc.next_steps
+    return Update(v.choice(B_STATUS), v.choice(B_SEVERITY), current, next_steps, when, changes), {}
 
 
 def parse_resolve(values: dict, config: Config, inc: Incident) -> tuple[str, dict, dict]:

@@ -98,6 +98,45 @@ class WebSettings:
 
 
 @dataclass(frozen=True)
+class FormDef:
+    """A custom form: a named set of custom fields collected at any point of an incident."""
+
+    id: str
+    title: str                                        # Slack shows at most 24 characters
+    sections: tuple[tuple[str, tuple[str, ...]], ...]  # (section title or "", field slugs)
+    description: str = ""
+    required: tuple[str, ...] = ()
+    incident_types: tuple[str, ...] = ()
+    severities: tuple[str, ...] = ()
+    available: str = "any"                            # open | resolved | any
+    post_to_channel: bool = True
+    submit_label: str = "Submit"
+
+    @property
+    def fields(self) -> tuple[str, ...]:
+        return tuple(slug for _, slugs in self.sections for slug in slugs)
+
+    def applies(self, inc) -> bool:
+        if self.incident_types and inc.type_slug not in self.incident_types:
+            return False
+        if self.severities and inc.severity_slug not in self.severities:
+            return False
+        return {"open": inc.is_open, "resolved": not inc.is_open}.get(self.available, True)
+
+
+@dataclass(frozen=True)
+class FormLayout:
+    """Sections and hidden built-in inputs for the declare, update and resolve forms."""
+
+    sections: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    hide: tuple[str, ...] = ()
+
+
+HIDEABLE = {"declare": ("summary", "current_status", "next_steps"), "update": ("current_status", "next_steps"),
+            "resolve": ()}
+
+
+@dataclass(frozen=True)
 class RetroQuestion:
     slug: str
     prompt: str
@@ -222,6 +261,14 @@ class Config:
     audit: AuditSettings = field(default_factory=AuditSettings)
     retrospectives: RetroSettings = field(default_factory=RetroSettings)
     ai: AiSettings = field(default_factory=AiSettings)
+    forms: tuple[FormDef, ...] = ()
+    form_layout: dict = field(default_factory=dict)   # "declare" | "update" | "resolve" -> FormLayout
+
+    def form(self, form_id: str) -> "FormDef | None":
+        return next((f for f in self.forms if f.id == form_id), None)
+
+    def layout(self, form: str) -> FormLayout:
+        return self.form_layout.get(form) or FormLayout()
     alert_sources: tuple[AlertSource, ...] = ()
     update_overdue_minutes: int = 5  # incident.update_overdue fires this long after a missed update
     custom_fields: tuple = ()  # tuple[fields.FieldDef, ...]
@@ -270,7 +317,7 @@ _TOP_KEYS = {
     "slash_command", "identifier_prefix", "channel", "announce_channel", "severities", "statuses", "roles",
     "incident_types", "default_incident_type", "default_next_update_minutes", "reminder_minutes_before",
     "pin_kickoff_message", "zoom", "default_bookmarks", "webhooks", "api", "web", "custom_fields", "workflows_dir",
-    "audit", "alert_sources", "update_overdue_minutes", "retrospectives", "ai",
+    "audit", "alert_sources", "update_overdue_minutes", "retrospectives", "ai", "forms", "form_layout",
 }
 _FIELD_KEYS = {"slug", "name", "type", "forms", "required", "options", "description", "show_when",
                "show_on_pinned_message"}
@@ -469,6 +516,104 @@ def _web(raw) -> WebSettings:
         sso=sso,
         password_login=password_login,
     )
+
+
+_FORM_ID = re.compile(r"^[a-z][a-z0-9-]{0,39}$")
+
+
+def _sections(raw, where: str, known: dict) -> tuple:
+    """`fields: [a, b]` or `sections: [{title, fields}]` -> ((title, (slugs...)), ...)."""
+    if "sections" in raw and "fields" in raw:
+        raise ConfigError(f"{where}: use fields or sections, not both")
+    if "sections" in raw:
+        items = []
+        for i, s in enumerate(_list(raw["sections"], f"{where}.sections")):
+            s = _mapping(s, f"{where}.sections[{i}]")
+            if set(s) - {"title", "fields"}:
+                raise ConfigError(f"{where}.sections[{i}] takes title and fields")
+            items.append((str(s.get("title") or "").strip()[:150],
+                          tuple(str(x) for x in _list(s.get("fields"), f"{where}.sections[{i}].fields"))))
+    else:
+        items = [("", tuple(str(x) for x in _list(raw.get("fields"), f"{where}.fields")))]
+    seen: set[str] = set()
+    for _, slugs in items:
+        for slug in slugs:
+            if slug not in known:
+                raise ConfigError(f"{where}: there is no custom field {slug!r}")
+            if slug in seen:
+                raise ConfigError(f"{where}: {slug} is listed twice")
+            seen.add(slug)
+    return tuple(items)
+
+
+def _forms(raw, custom_fields, types, severities) -> tuple[FormDef, ...]:
+    known = {f.slug: f for f in custom_fields}
+    out = []
+    for i, item in enumerate(_list(raw, "forms")):
+        item = _mapping(item, f"forms[{i}]")
+        unknown = set(item) - {"id", "title", "description", "fields", "sections", "required", "show_when",
+                               "available", "post_to_channel", "submit_label"}
+        if unknown:
+            raise ConfigError(f"forms[{i}]: unknown keys {sorted(unknown)}")
+        form_id = str(item.get("id") or "")
+        if not _FORM_ID.match(form_id):
+            raise ConfigError(f"forms[{i}].id must be lowercase letters, numbers and hyphens, e.g. breach-assessment")
+        where = f"forms.{form_id}"
+        title = str(item.get("title") or "").strip()
+        if not 1 <= len(title) <= 24:
+            raise ConfigError(f"{where}.title must be 1-24 characters (Slack's limit for form titles)")
+        sections = _sections(item, where, known)
+        slugs = [s for _, group in sections for s in group]
+        if not 1 <= len(slugs) <= 30:
+            raise ConfigError(f"{where} needs 1 to 30 fields")
+        required = tuple(str(x) for x in _list(item.get("required"), f"{where}.required"))
+        bad = [r for r in required if r not in slugs]
+        if bad:
+            raise ConfigError(f"{where}.required: {bad} are not fields of this form")
+        if any(known[r].type == "checkbox" for r in required):
+            raise ConfigError(f"{where}.required: a checkbox cannot be required (unticked is a valid answer)")
+        show = _mapping(item.get("show_when"), f"{where}.show_when")
+        if set(show) - {"incident_types", "severities"}:
+            raise ConfigError(f"{where}.show_when takes incident_types and severities")
+        when_types = tuple(slugify(str(t)) for t in _list(show.get("incident_types"), f"{where}.show_when"))
+        when_sevs = tuple(slugify(str(s)) for s in _list(show.get("severities"), f"{where}.show_when"))
+        if set(when_types) - {t.slug for t in types}:
+            raise ConfigError(f"{where}.show_when.incident_types: unknown {sorted(set(when_types) - {t.slug for t in types})}")
+        if set(when_sevs) - {s.slug for s in severities}:
+            raise ConfigError(f"{where}.show_when.severities: unknown {sorted(set(when_sevs) - {s.slug for s in severities})}")
+        available = str(item.get("available", "any"))
+        if available not in ("open", "resolved", "any"):
+            raise ConfigError(f"{where}.available must be open, resolved or any")
+        submit = str(item.get("submit_label") or "Submit").strip()[:24]
+        out.append(FormDef(id=form_id, title=title, sections=sections,
+                           description=str(item.get("description") or "").strip()[:2000], required=required,
+                           incident_types=when_types, severities=when_sevs, available=available,
+                           post_to_channel=bool(item.get("post_to_channel", True)), submit_label=submit))
+    if len({f.id for f in out}) != len(out):
+        raise ConfigError("forms has two forms with the same id")
+    return tuple(out)
+
+
+def _form_layout(raw, custom_fields) -> dict:
+    raw = _mapping(raw, "form_layout")
+    out = {}
+    for form, spec in raw.items():
+        if form not in HIDEABLE:
+            raise ConfigError(f"form_layout.{form}: only declare, update and resolve can be laid out here "
+                              "(custom forms take sections themselves)")
+        spec = _mapping(spec, f"form_layout.{form}")
+        if set(spec) - {"sections", "hide"}:
+            raise ConfigError(f"form_layout.{form} takes sections and hide")
+        on_form = {f.slug: f for f in custom_fields if form in f.forms}
+        sections = _sections({"sections": spec.get("sections") or []}, f"form_layout.{form}", on_form) \
+            if spec.get("sections") else ()
+        hide = tuple(str(h) for h in _list(spec.get("hide"), f"form_layout.{form}.hide"))
+        bad = [h for h in hide if h not in HIDEABLE[form]]
+        if bad:
+            raise ConfigError(f"form_layout.{form}.hide: {bad} cannot be hidden; "
+                              f"choose from {list(HIDEABLE[form]) or 'nothing'}")
+        out[form] = FormLayout(sections=sections, hide=hide)
+    return out
 
 
 def _retros(raw, severities) -> RetroSettings:
@@ -747,6 +892,7 @@ def parse_config(data) -> Config:
 
     zoom = _mapping(data.get("zoom"), "zoom")
     severities = _choices(data.get("severities"), "severities", DEFAULT_SEVERITIES)
+    custom = _custom_fields(data.get("custom_fields"), types, severities)
     return Config(
         slash_command=command,
         identifier_prefix=str(data.get("identifier_prefix", "IR")).strip() or "IR",
@@ -775,10 +921,12 @@ def parse_config(data) -> Config:
         web=_web(data.get("web")),
         audit=_audit(data.get("audit")),
         retrospectives=_retros(data.get("retrospectives"), severities),
+        forms=_forms(data.get("forms"), custom, types, severities),
+        form_layout=_form_layout(data.get("form_layout"), custom),
         ai=_ai(data.get("ai")),
         alert_sources=_alert_sources(data.get("alert_sources"), types, severities),
         update_overdue_minutes=_int(data.get("update_overdue_minutes"), "update_overdue_minutes", 5, 0),
-        custom_fields=_custom_fields(data.get("custom_fields"), types, severities),
+        custom_fields=custom,
         workflows_dir=str(data.get("workflows_dir") or "workflows"),
     )
 

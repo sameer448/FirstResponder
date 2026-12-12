@@ -34,6 +34,7 @@ Apache-2.0 licensed.
 | `/ir tasks` | incident channel | Opens the task list: tick tasks off, add new ones with an owner and due date. |
 | `/ir note <text>` | incident channel | Adds a note to the timeline. |
 | `/ir retro` | incident channel | After resolve: starts the retrospective, or opens your answers to it. |
+| `/ir form [id]` | incident channel | Lists the custom forms for this incident, or opens one. |
 | `/ir summary` | incident channel | AI catch-up on the incident, only you see it (when AI assistance is on). |
 | `/ir timeline` | incident channel | Shows the timeline (only you see it). |
 | `/ir resolve` | incident channel | Resolves the incident, records the resolution and duration, cancels the reminder. |
@@ -210,6 +211,70 @@ and every API call (including refused ones), with who, when and from where.
 Filter it, page through it, or export it as CSV. Set `audit.file:
 audit.jsonl` to also append every entry as a JSON line next to the config, for
 your SIEM to collect. Passwords and form text are never logged.
+
+## Forms
+
+Every incident has three built-in forms: **declare**, **update** and
+**resolve**. Custom fields choose which of them they appear on (`forms:`),
+whether they are required there, and when they show (`show_when`, see
+Custom fields).
+
+**Custom forms** collect information at any other moment: a breach
+assessment, a materiality decision, a containment checklist, a lead handover.
+A form is a named, ordered set of custom fields:
+
+```yaml
+forms:
+  - id: breach-assessment
+    title: Breach assessment               # at most 24 characters
+    description: Fill in as soon as the scope is known.
+    sections:                              # or simply fields: [a, b, c]
+      - {title: Scope, fields: [data_categories, records_exposed]}
+      - {title: Notification, fields: [regulator_notified]}
+    required: [data_categories]
+    show_when: {incident_types: [data_breach], severities: [sev1, sev2]}
+    available: any                         # open | resolved | any
+    post_to_channel: true                  # post the answers in the channel
+```
+
+- **Filling one in:** the pinned card's ⋯ menu → **Forms**, or
+  `/ir form breach-assessment`. Field conditions work as on the other forms,
+  so a field can appear only when an earlier answer calls for it.
+- **Asking someone:** a workflow step, or anyone through the API, posts
+  "please fill in" with a **Fill in** button; the request is marked done
+  when it is submitted, and a reminder is posted once if it becomes overdue:
+  ```yaml
+  - action: incident.request_form
+    form: materiality
+    assignee: role:comms        # lead, role:<slug>, or a Slack user ID
+    due_in_hours: 24
+    note: "Needed for the disclosure decision on {{ incident.identifier }}."
+  ```
+- **On submit:** answers are saved to the incident's custom fields (so they
+  show on the pinned card, in the web UI, the retrospective and to
+  workflows), the submission is kept (who, when, answers), the timeline gets
+  an entry, and `form.submitted` fires with the answers, so workflows can
+  react (for example, if `material` is `Yes`, page the general counsel).
+- **Seeing them:** the incident's **Forms** tab in the web UI, and
+  `GET /api/v1/incidents/{id}/forms`. `POST /api/v1/incidents/{id}/forms/{form}`
+  with `{"answers": {...}}` submits one through the API.
+
+**Layout of the built-in forms.** Group custom fields into sections, and hide
+built-in inputs you do not use:
+
+```yaml
+form_layout:
+  declare:
+    hide: [next_steps]                     # declare: summary, current_status, next_steps
+    sections:
+      - {title: What happened, fields: [attack_vector, affected_systems]}
+  update:
+    hide: [next_steps]                     # update: current_status, next_steps (they keep their value)
+```
+
+**Keep the declare form short.** Every required field there slows down the
+first minute of an incident. Ask for the minimum when declaring, and collect
+details later with custom forms that workflows request from the right person.
 
 ## Retrospectives in the channel
 
@@ -460,6 +525,7 @@ commander through PagerDuty. See `examples/workflows/`.
 | `incident.set_field` | `field` (custom field slug), `value` |
 | `incident.assign_role` | `role` (`lead` or a role slug), `user` |
 | `incident.add_task` | `title`; `assignee` (a Slack user ID, e.g. `"{{ incident.lead }}"`), `due_in_hours` |
+| `incident.request_form` | `form` (a custom form id); `assignee` (`lead`, `role:<slug>` or a Slack user ID), `due_in_hours`, `note` |
 | `pagerduty.event` | `routing_key_env` (the variable holding the PagerDuty integration key); `summary`, `severity` (critical, error, warning, info), `event_action` (trigger, acknowledge, resolve; default trigger), `dedup_key` (default the incident identifier), `source` |
 | `jira.create_issue` | `base_url` (https://…atlassian.net), `project` (key), `summary`, `email_env`, `token_env`; `issue_type` (default Task), `description`, `labels`, `post_link` (default true: link and bookmark in the channel), `save_to_field` (custom field for the issue key) |
 | `http.request` | `url`; `method` (default POST), `json` or `body`, `headers`, `headers_from_env`, `timeout` (seconds) |
@@ -559,7 +625,7 @@ Every change to an incident is recorded as an event:
 `incident.status_changed` · `incident.severity_changed` · `incident.lead_changed` ·
 `incident.roles_changed` · `incident.note_added` · `incident.custom_field_changed` ·
 `incident.resolved` · `incident.update_overdue` · `task.created` · `task.completed` · `task.reopened` ·
-`retro.started` · `retro.skipped` · `retro.completed`
+`retro.started` · `retro.skipped` · `retro.completed` · `form.requested` · `form.submitted`
 
 Webhooks listed in `firstresponder.yaml` receive these events as JSON POSTs:
 
@@ -624,6 +690,7 @@ of the host only.
 - [x] Phase 4: web UI (dashboard, incidents, tasks, retrospectives, settings editor, users), follow-up tasks, redesigned Slack messages and channel topic
 - [x] Phase 5: single sign-on (Slack, OIDC), audit log, private incidents, alerts from monitoring tools, PagerDuty and Jira actions, scheduled workflows and overdue escalation
 - [x] Phase 6: retrospectives in the incident channel; optional AI catch-ups and retrospective summaries (Claude via Anthropic or Bedrock, redacted, drafts only)
+- [x] Workflow tests and PR impact comments; custom forms with requests, and layout for the built-in forms
 - [ ] Next: regulatory clocks (GDPR, SEC, HIPAA), runbook checklists per type, metrics dashboard, status page, Microsoft Teams
 
 ## Development
