@@ -118,7 +118,7 @@ class WebTest(unittest.TestCase):
         self.assertIn("SameSite=lax", cookie)
         page = self.client.get("/")
         self.assertEqual(page.status_code, 200)
-        self.assertIn("Open incidents", page.text)
+        self.assertIn("Active incidents", page.text)
         self.assertIn("Phishing of finance team", page.text)
         self.assertIn("script-src 'self'", page.headers["content-security-policy"])
         self.assertEqual(page.headers["x-frame-options"], "DENY")
