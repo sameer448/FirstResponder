@@ -620,14 +620,61 @@ commander through PagerDuty. See `examples/workflows/`.
 | `incident.add_task` | `title`; `assignee` (a Slack user ID, e.g. `"{{ incident.lead }}"`), `due_in_hours` |
 | `incident.request_form` | `form` (a custom form id); `assignee` (`lead`, `role:<slug>` or a Slack user ID), `due_in_hours`, `note` |
 | `pagerduty.event` | `routing_key_env` (the variable holding the PagerDuty integration key); `summary`, `severity` (critical, error, warning, info), `event_action` (trigger, acknowledge, resolve; default trigger), `dedup_key` (default the incident identifier), `source` |
-| `jira.create_issue` | `base_url` (https://…atlassian.net), `project` (key), `summary`, `email_env`, `token_env`; `issue_type` (default Task), `description`, `labels`, `post_link` (default true: link and bookmark in the channel), `save_to_field` (custom field for the issue key) |
+| `jira.create_issue` | `base_url` (https://…atlassian.net; any other address needs a `connection`), `project` (key), `summary`, `email_env`, `token_env`; `issue_type` (default Task), `description`, `labels`, `post_link` (default true: link and bookmark in the channel), `save_to_field` (custom field for the issue key) |
 | `linear.create_issue` | `api_key_env` (a personal API key `lin_api_…`, or an OAuth token), `team_id` (the team's UUID), `title`; `description` (Markdown), `priority` (0 none, 1 urgent, 2 high, 3 medium, 4 low), `label_ids`, `project_id`, `post_link` (default true), `save_to_field` |
 | `opsgenie.alert` | `api_key_env` (an Opsgenie API integration key); `alert_action` (create, acknowledge, close; default create), `message` (needed to create), `alias` (default the incident identifier, so later steps acknowledge or close the same alert), `priority` (P1–P5, default P3), `description`, `responders` (e.g. `{type: team, name: SecOps}`; types team, user, escalation, schedule), `tags`, `note`, `region` (us or eu) |
 | `incident.attach_runbook` | `runbook` (a runbook id). Does nothing if it is already attached |
-| `http.request` | `url`; `method` (default POST), `json` or `body`, `headers`, `headers_from_env`, `timeout` (seconds), `safe_to_repeat` (true if the receiving end de-duplicates, so the call may be retried after a timeout or server error) |
+| `http.request` | `url` (a fixed https address, or under the step's `connection`); `connection` (needed to send secrets, see below), `method` (default POST), `json` or `body`, `headers`, `headers_from_env` (secrets the connection lists), `timeout` (seconds), `safe_to_repeat` (true if the receiving end de-duplicates, so the call may be retried after a timeout or server error) |
 
 Every step can have a `name`, `continue_on_error: true` (otherwise the first
 failing step stops the run) and `retries` (0–5, default 2).
+
+### Connections: where secrets may go
+
+A workflow step can only send a secret through a **connection** defined in
+`firstresponder.yaml`:
+
+```yaml
+connections:
+  - name: siem
+    url: https://siem.example.com/api      # requests must stay under this URL
+    secrets: [SIEM_TOKEN]                  # what steps using it may send
+  - name: goalert
+    url: http://goalert.internal:8081
+    secrets: [GOALERT_AUTH]
+    allow_private_network: true            # a service on your own network
+```
+
+```yaml
+  - action: http.request
+    connection: siem
+    url: https://siem.example.com/api/incidents
+    headers_from_env: {Authorization: SIEM_TOKEN}
+```
+
+- **Steps that send secrets need a connection.** An `http.request` step with
+  `headers_from_env` must name a connection that lists those variables. Its
+  URL must stay under the connection's `url`; templates may fill in the path,
+  never the host.
+- **Jira:** `jira.create_issue` sends its keys only to
+  `https://<site>.atlassian.net`, unless the step names a connection for
+  another address.
+- **FirstResponder's own secrets can never be sent by a workflow,** whatever
+  a connection says: the Slack tokens, `DATABASE_URL`, `POSTGRES_PASSWORD`,
+  the Zoom keys, the AI key, the SSO client secret and the webhook signing
+  secrets.
+- **Internal addresses are refused.** Every outbound call from a workflow or
+  a webhook must reach a public internet address. Private, loopback,
+  link-local (including cloud metadata at 169.254.169.254), carrier-grade
+  NAT and IPv4-mapped forms are all refused. The address checked is the one
+  actually connected to, so a hostname that resolves to an internal address
+  is refused too.
+- **Opting in:** a connection or webhook can allow its own network with
+  `allow_private_network: true`, which is also what permits plain `http://`.
+- **Proxies:** outbound calls ignore proxy settings in the environment.
+
+These rules hold whoever edits the workflows: an admin in the web UI cannot
+send the Slack token, or anything else, to an address of their choosing.
 
 ### How runs survive restarts and failures
 
@@ -829,7 +876,9 @@ set `web.public_url` to share it.
 - Every incident channel is created by FirstResponder's own bot, so a private
   channel really is private.
 - The bot only invites the people configured for the incident type, plus the
-  declarer and anyone given a role or a task. It only pages people or opens
+  declarer and anyone given a role or a task. Workflows send secrets only
+  through connections, never FirstResponder's own, and never to internal
+  addresses unless a connection allows it (see "Connections"). It only pages people or opens
   tickets through workflows you write (PagerDuty, Jira, http.request).
 - When a setup step fails (an invite, a bookmark, Zoom), the failure is posted
   in the channel as a setup note and the rest of the setup still runs.

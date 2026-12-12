@@ -1,5 +1,6 @@
 # Send every declared or resolved incident to another system over HTTPS.
-# Set SIEM_TOKEN in .env, then change enabled to true.
+# Needs the "siem" connection (connections: in firstresponder.yaml), which is the
+# only place SIEM_TOKEN may be sent. Set SIEM_TOKEN in .env, then change enabled to true.
 id: forward-to-siem
 name: Forward incidents to the SIEM
 enabled: false
@@ -8,6 +9,7 @@ steps:
   - action: http.request
     method: POST
     url: https://siem.example.com/api/incidents
+    connection: siem
     headers_from_env: {Authorization: SIEM_TOKEN}
     json:
       id: "{{ incident.identifier }}"

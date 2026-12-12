@@ -101,6 +101,7 @@ class Runtime:
             self.bus.webhook_routes = config.webhook_routes
         if self.dispatcher is not None:
             self.dispatcher.targets = targets
+            self.dispatcher.private = {w.name for w in config.webhooks if w.allow_private_network}
             if targets and not self._dispatcher_running:
                 self.dispatcher.start()
                 self._dispatcher_running = True

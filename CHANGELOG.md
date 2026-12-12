@@ -3,6 +3,27 @@
 Each version upgrades its database on its own at start-up (Alembic
 migrations); back up the database before upgrading.
 
+## Unreleased
+
+### Security
+- **Connections:** a workflow step can send a secret only through a named
+  connection (`connections:` in `firstresponder.yaml`) that lists it, and only
+  to URLs under that connection's base.
+  - `jira.create_issue` sends its keys only to `*.atlassian.net`, unless a
+    connection says otherwise.
+  - FirstResponder's own secrets (Slack tokens, the database address, the AI
+    key, the SSO and webhook secrets) can never be sent by a workflow.
+- **No internal destinations:** outbound calls from workflows and webhooks
+  must reach a public internet address. The check uses the address actually
+  connected to, so DNS tricks do not get around it. Private-network targets
+  need `allow_private_network: true` on the connection or webhook. Proxy
+  settings in the environment are ignored.
+
+**Upgrading:** an `http.request` step with `headers_from_env` now needs a
+`connection`. A webhook to `http://localhost` or another internal address
+needs `allow_private_network: true`. FirstResponder refuses to start, and
+names the step, until you add them.
+
 ## 0.11.0 (2026-12-13)
 
 ### Ready on install

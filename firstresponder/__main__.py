@@ -300,7 +300,8 @@ def cmd_run(_args) -> None:
              f": {', '.join(enabled)}" if enabled else "")
     build_app(bolt=bolt, config=config, service=service, engine=engine)
 
-    dispatcher = WebhookDispatcher(repo, targets)
+    dispatcher = WebhookDispatcher(repo, targets,
+                                   private={w.name for w in config.webhooks if w.allow_private_network})
     if targets:
         dispatcher.start()
         log.info("Sending events to %d webhook(s): %s", len(targets), ", ".join(targets))

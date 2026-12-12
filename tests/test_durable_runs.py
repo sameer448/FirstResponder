@@ -329,6 +329,10 @@ class ConcurrencyTest(unittest.TestCase):
         import time
 
         svc, clock = make(FIELD_CONFIG)
+        tmp = tempfile.TemporaryDirectory()
+        # A file database, as in production: the in-memory test database is one
+        # connection, which threads must not share.
+        svc.repo = Repository(f"sqlite:///{Path(tmp.name) / 'fr.db'}")
         svc.events = EventBus(svc.repo, svc.config, clock=clock)
         engine = WorkflowEngine(workflows=[wf(NOTE_THEN_POST, svc.config)], service=svc, session=ScriptedHTTP(200),
                                 clock=clock, env={}, workers=2)
@@ -336,12 +340,14 @@ class ConcurrencyTest(unittest.TestCase):
         engine.start()
         try:
             declare(svc)
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + 20
             while time.monotonic() < deadline and svc.repo.runs()[0].status != "succeeded":
                 time.sleep(0.05)
             self.assertEqual(svc.repo.runs()[0].status, "succeeded")
         finally:
             engine.stop()
+            svc.repo.engine.dispose()
+            tmp.cleanup()
         self.assertEqual(engine._threads, [])
 
     def test_only_one_of_many_workers_claims_a_run(self):

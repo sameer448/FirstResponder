@@ -49,6 +49,7 @@ steps:
     text: "Escalated by {{ workflow.name }} after {{ event.type }}"
   - action: http.request
     url: https://pager.example.com/v1/events
+    connection: pager
     headers_from_env: {Authorization: PAGER_TOKEN}
     json:
       summary: "{{ incident.identifier }} {{ incident.name }}"
@@ -120,7 +121,7 @@ class ValidationTest(unittest.TestCase):
                 {"field": "incident.custom_fields.attack_vector", "is": "Aliens"}]}},
             "no custom field 'nope'": {**base, "steps": [{"action": "incident.set_field", "field": "nope", "value": 1}]},
             "unknown role 'janitor'": {**base, "steps": [{"action": "incident.assign_role", "role": "janitor", "user": "U1"}]},
-            "must use https": {**base, "steps": [{"action": "http.request", "url": "http://evil.example.com"}]},
+            "must be a fixed https": {**base, "steps": [{"action": "http.request", "url": "http://evil.example.com"}]},
             "must start with incident. or event.": {**base, "when": {"rules": [{"field": "os.environ", "is": "x"}]}},
             "'incident' or a Slack channel ID": {**base, "steps": [
                 {"action": "slack.post_message", "text": "t", "channel": "#general"}]},

@@ -257,6 +257,21 @@ alert_sources: []
 #    declare_when: "{{ alert.status == 'firing' }}"
 #    resolve_when: "{{ alert.status == 'resolved' }}"
 
+# Connections: the only way a workflow step may send a secret. A step names a
+# connection; its URL must stay under the connection's url, and it may send only
+# the environment variables listed under secrets. Every outbound call must reach a
+# public internet address unless allow_private_network: true (for a service on your
+# own network, such as a self-hosted pager). FirstResponder's own secrets (Slack
+# tokens, DATABASE_URL, the AI key, the SSO secret, webhook secrets) can never be listed.
+connections:
+  - name: siem
+    url: https://siem.example.com/api
+    secrets: [SIEM_TOKEN]
+#  - name: goalert
+#    url: http://goalert.internal:8081
+#    secrets: [GOALERT_AUTH]
+#    allow_private_network: true
+
 # Outbound webhooks: every incident event is POSTed, signed with HMAC-SHA256.
 # The secret is read from the environment variable named in secret_env.
 # Leave out "events" to receive every event type.
