@@ -147,9 +147,14 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
     def cfg():
         return service.config
 
-    def local(dt: datetime | None, fmt: str = "%b %d, %H:%M") -> str:
+    def local(dt: datetime | str | None, fmt: str = "%b %d, %H:%M") -> str:
         if dt is None:
             return "–"
+        if isinstance(dt, str):  # ISO timestamps kept in JSON (e.g. a workflow step's next try)
+            try:
+                dt = datetime.fromisoformat(dt)
+            except ValueError:
+                return dt
         return dt.astimezone(cfg().tz).strftime(fmt)
 
     def ago(dt: datetime | None) -> str:
@@ -814,6 +819,17 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
         visible = {i.id for i in all_incidents(view)}
         rows = [r for r in repo.runs(limit=200) if r.incident_id is None or r.incident_id in visible]
         return render(request, view, "runs.html", rows=rows)
+
+    @action("/runs/{run_id:int}/resolve", "responder")
+    def resolve_run(request, view, form, run_id: int):
+        run = repo.get_run(run_id)
+        if run is None or (run.incident_id is not None and not can_see(view, repo.get(run.incident_id))):
+            raise HTTPException(404, "No such workflow run")
+        try:
+            flash(view, engine().resolve(run_id, str(form.get("decision", "")), view.actor))
+        except ValueError as exc:
+            flash(view, str(exc), "error")
+        return back(f"/incidents/{run.incident_id}?tab=workflows" if run.incident_id else "/runs")
 
     @page("/account")
     def account(request, view):

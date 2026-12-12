@@ -23,20 +23,28 @@ Files live in the workflows directory (workflows_dir in firstresponder.yaml).
 Every file is validated when FirstResponder starts; a mistake stops startup
 with a message naming the file, workflow and step.
 
-Runs happen in the background after the change that triggered them, and each
-run is recorded with a log of its steps. Changes made by a workflow are
+Runs are queued in the database when their trigger fires and executed by
+worker threads, each recorded with a log of its steps. A restart resumes them;
+temporary failures are retried (see WorkflowEngine). A step can set
+retries: 0-5 (default 2); http.request can set safe_to_repeat: true when the
+receiving end de-duplicates, so it is also retried after timeouts and 5xx. Changes made by a workflow are
 attributed to "workflow:<id>" and never trigger other workflows, so
 workflows cannot set each other off in loops.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import random
 import re
-from concurrent.futures import ThreadPoolExecutor
+import secrets
+import socket
+import threading
+import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -71,6 +79,75 @@ class WorkflowError(ConfigError):
 
 class StepError(Exception):
     """A step could not do its job; the message goes into the run log."""
+
+
+class TransientError(StepError):
+    """The service could not take the request right now (HTTP 429 or 5xx).
+
+    refused: the service certainly did not carry it out (429: rate limited), so
+    any action may try again. Otherwise (5xx) it may have, so only actions that
+    are safe to repeat try again."""
+
+    def __init__(self, message: str, *, refused: bool = False, retry_after: float | None = None):
+        super().__init__(message)
+        self.refused, self.retry_after = refused, retry_after
+
+
+def _retry_after(resp) -> float | None:
+    """Seconds from a Retry-After header (a number of seconds or an HTTP date), if any."""
+    headers = getattr(resp, "headers", None) or {}
+    value = headers.get("Retry-After") or headers.get("retry-after")
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+
+        return max(0.0, (parsedate_to_datetime(str(value)) - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def _check_status(resp, ok: tuple[int, ...], prefix: str = "") -> None:
+    code = resp.status_code
+    if code in ok:
+        return
+    if code == 429 or code >= 500:
+        raise TransientError(f"{prefix}HTTP {code}", refused=code == 429, retry_after=_retry_after(resp))
+    raise StepError(f"{prefix}HTTP {code}")
+
+
+def failure_kind(exc: BaseException) -> tuple[str, float | None]:
+    """How a step failed: "refused" (certainly not carried out; safe to retry),
+    "transient" (temporary, but it may have happened), or "permanent"."""
+    if isinstance(exc, TransientError):
+        return ("refused" if exc.refused else "transient"), exc.retry_after
+    if isinstance(exc, StepError):
+        return "permanent", None
+    response = getattr(exc, "response", None)
+    if type(exc).__name__ == "SlackApiError" and response is not None:
+        code = getattr(response, "status_code", 200)
+        error = response.get("error") if hasattr(response, "get") else None
+        if code == 429 or error == "ratelimited":
+            return "refused", _retry_after(response)
+        if code >= 500 or error in ("internal_error", "fatal_error", "service_unavailable", "request_timeout"):
+            return "transient", None
+        return "permanent", None
+    try:
+        import requests
+
+        if isinstance(exc, requests.ConnectTimeout):
+            return "refused", None       # never connected, so nothing was sent
+        if isinstance(exc, (requests.ConnectionError, requests.Timeout)):
+            return "transient", None
+    except ImportError:  # pragma: no cover
+        pass
+    if isinstance(exc, (TimeoutError, ConnectionError)) or type(exc).__name__ in ("URLError", "RemoteDisconnected"):
+        return "transient", None
+    return "permanent", None
 
 
 # ---- templates ----------------------------------------------------------------
@@ -207,6 +284,10 @@ class Action:
     required: tuple[str, ...]
     optional: tuple[str, ...]
     run: Callable
+    # True when doing it twice has the same effect as once (a dedup key, an
+    # "already attached" check, setting a value): it may be retried after a
+    # timeout or 5xx, and repeated if FirstResponder stopped in the middle of it.
+    repeat_safe: bool = False
 
 
 def _users(engine, ctx, raw, *, allow_emails=True) -> list[str]:
@@ -346,8 +427,7 @@ def _pagerduty(engine, ctx, params, incident_id):
             body["links"] = [{"href": url, "text": "FirstResponder incident"}]
     resp = engine.session.post(PAGERDUTY_URL, json=body, timeout=10, allow_redirects=False,
                                headers={"User-Agent": "FirstResponder-Workflows/1"})
-    if resp.status_code not in (200, 202):
-        raise StepError(f"PagerDuty answered HTTP {resp.status_code}")
+    _check_status(resp, (200, 202), "PagerDuty answered ")
     return f"PagerDuty {action} ({body['dedup_key']})"
 
 
@@ -377,8 +457,7 @@ def _jira(engine, ctx, params, incident_id):
                                allow_redirects=False, headers={"Authorization": f"Basic {auth}",
                                                                "Accept": "application/json",
                                                                "User-Agent": "FirstResponder-Workflows/1"})
-    if resp.status_code != 201:
-        raise StepError(f"Jira answered HTTP {resp.status_code}")
+    _check_status(resp, (201,), "Jira answered ")
     key = str((resp.json() or {}).get("key", ""))
     if not _JIRA_KEY.match(key):
         raise StepError("Jira did not return an issue key")
@@ -438,8 +517,7 @@ def _opsgenie(engine, ctx, params, incident_id):
                 "note": str(render(PLAIN_TEMPLATES, params.get("note", ""), ctx))[:25000]}
         endpoint = f"{base}/v2/alerts/{quote(alias, safe='')}/{action}?identifierType=alias"
     resp = engine.session.post(endpoint, json=body, timeout=10, allow_redirects=False, headers=headers)
-    if resp.status_code != 202:
-        raise StepError(f"Opsgenie answered HTTP {resp.status_code}")
+    _check_status(resp, (202,), "Opsgenie answered ")
     return f"Opsgenie {action} ({alias})"
 
 
@@ -467,8 +545,7 @@ def _linear(engine, ctx, params, incident_id):
                                timeout=15, allow_redirects=False,
                                headers={"Authorization": auth, "Content-Type": "application/json",
                                         "User-Agent": "FirstResponder-Workflows/1"})
-    if resp.status_code != 200:
-        raise StepError(f"Linear answered HTTP {resp.status_code}")
+    _check_status(resp, (200,), "Linear answered ")
     data = resp.json() or {}
     if data.get("errors"):
         raise StepError(f"Linear refused the issue: {str(data['errors'][0].get('message', ''))[:200]}")
@@ -525,32 +602,33 @@ def _http(engine, ctx, params, incident_id):
     elif "body" in params:
         kwargs["data"] = str(render(PLAIN_TEMPLATES, params["body"], ctx)).encode()
     resp = engine.session.request(params.get("method", "POST"), url, **kwargs)
-    if not 200 <= resp.status_code < 300:
-        raise StepError(f"HTTP {resp.status_code}")
+    _check_status(resp, tuple(range(200, 300)))
     return f"HTTP {resp.status_code}"
 
 
 ACTIONS: dict[str, Action] = {
     "slack.post_message": Action(("text",), ("channel",), _slack_message),
     "slack.dm": Action(("users", "text"), (), _slack_dm),
-    "slack.invite": Action((), ("users", "groups"), _slack_invite),
+    "slack.invite": Action((), ("users", "groups"), _slack_invite, repeat_safe=True),
     "slack.add_bookmark": Action(("title", "url"), (), _slack_bookmark),
     "incident.add_note": Action(("text",), (), _add_note),
-    "incident.set_field": Action(("field", "value"), (), _set_field),
-    "incident.assign_role": Action(("role", "user"), (), _assign_role),
+    "incident.set_field": Action(("field", "value"), (), _set_field, repeat_safe=True),
+    "incident.assign_role": Action(("role", "user"), (), _assign_role, repeat_safe=True),
     "incident.add_task": Action(("title",), ("assignee", "due_in_hours"), _add_task),
     "incident.request_form": Action(("form",), ("assignee", "due_in_hours", "note"), _request_form),
-    "incident.attach_runbook": Action(("runbook",), (), _attach_runbook),
+    "incident.attach_runbook": Action(("runbook",), (), _attach_runbook, repeat_safe=True),
     "opsgenie.alert": Action(("api_key_env",), ("alert_action", "message", "alias", "priority", "description",
-                                                "responders", "tags", "note", "region"), _opsgenie),
+                                                "responders", "tags", "note", "region"), _opsgenie,
+                             repeat_safe=True),   # the alias de-duplicates
     "linear.create_issue": Action(("api_key_env", "team_id", "title"),
                                   ("description", "priority", "label_ids", "project_id", "post_link",
                                    "save_to_field"), _linear),
     "pagerduty.event": Action(("routing_key_env",), ("summary", "severity", "event_action", "dedup_key", "source"),
-                              _pagerduty),
+                              _pagerduty, repeat_safe=True),   # the dedup key de-duplicates
     "jira.create_issue": Action(("base_url", "project", "summary", "email_env", "token_env"),
                                 ("issue_type", "description", "labels", "post_link", "save_to_field"), _jira),
-    "http.request": Action(("url",), ("method", "headers", "headers_from_env", "json", "body", "timeout"), _http),
+    "http.request": Action(("url",), ("method", "headers", "headers_from_env", "json", "body", "timeout",
+                                      "safe_to_repeat"), _http),
 }
 
 
@@ -588,6 +666,11 @@ class Step:
     params: dict
     name: str = ""
     continue_on_error: bool = False
+    retries: int | None = None   # None: DEFAULT_RETRIES
+
+
+DEFAULT_RETRIES = 2              # so up to 3 attempts
+MAX_RETRIES = 5
 
 
 @dataclass(frozen=True)
@@ -614,6 +697,10 @@ def _validate_step(raw, where: str, config: Config) -> Step:
     continue_on_error = raw.pop("continue_on_error", False)
     if not isinstance(continue_on_error, bool):
         raise WorkflowError(f"{where}.continue_on_error must be true or false")
+    retries = raw.pop("retries", None)
+    if retries is not None and (isinstance(retries, bool) or not isinstance(retries, int)
+                                or not 0 <= retries <= MAX_RETRIES):
+        raise WorkflowError(f"{where}.retries must be a whole number from 0 to {MAX_RETRIES}")
     spec = ACTIONS.get(action)
     if spec is None:
         raise WorkflowError(f"{where}: unknown action {action!r}; available: {sorted(ACTIONS)}")
@@ -719,10 +806,12 @@ def _validate_step(raw, where: str, config: Config) -> Step:
         for header, env_name in (raw.get("headers_from_env") or {}).items():
             if not _ENV_NAME.match(str(env_name)):
                 raise WorkflowError(f"{where}.headers_from_env.{header} must name an environment variable")
+        if not isinstance(raw.get("safe_to_repeat", False), bool):
+            raise WorkflowError(f"{where}.safe_to_repeat must be true or false")
         timeout = raw.get("timeout", 10)
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 1 <= timeout <= 30:
             raise WorkflowError(f"{where}.timeout must be 1-30 seconds")
-    return Step(action, raw, name, continue_on_error)
+    return Step(action, raw, name, continue_on_error, retries)
 
 
 def _validate_rule(raw, where: str, config: Config) -> Rule:
@@ -838,9 +927,57 @@ def load_workflows(directory: Path, config: Config) -> tuple[Workflow, ...]:
 
 # ---- engine ---------------------------------------------------------------------
 
+LEASE = timedelta(minutes=5)          # a worker must check in within this, or the run is recovered
+STALE_EVENTS = timedelta(hours=6)     # undispatched events older than this are not run after an outage
+BACKOFF = (10, 60, 300, 900, 900)     # seconds before retry 1, 2, 3...
+MAX_WAIT = 900                        # cap on a Retry-After the service asks for
+MAINTENANCE_EVERY = 15.0              # seconds between lease recovery / dispatch sweeps
+
+
+def _jsonable(value):
+    return json.loads(json.dumps(value, default=str))
+
+
+def _definition(wf: Workflow) -> dict:
+    """What a run executes: pinned when it is queued, so editing the workflow
+    later never changes a run that already started."""
+    return {"name": wf.name, "once_per_incident": wf.once_per_incident,
+            "steps": [{"action": st.action, "name": st.name, "params": _jsonable(st.params),
+                       "continue_on_error": st.continue_on_error, "retries": st.retries} for st in wf.steps]}
+
+
+def repeat_safe(step: dict) -> bool:
+    spec = ACTIONS.get(step.get("action"))
+    if spec is None:
+        return False
+    return spec.repeat_safe or bool(step.get("action") == "http.request"
+                                    and (step.get("params") or {}).get("safe_to_repeat"))
+
+
 class WorkflowEngine:
+    """Matches events to workflows and runs them, durably.
+
+    A matching event becomes a queued run in the database, in the same
+    transaction that marks the event dispatched (events a crash left
+    undispatched are picked up again). Worker threads claim queued runs with a
+    lease and record every step as it goes, so a restart resumes a run where it
+    stopped instead of losing it or repeating finished steps.
+
+    - A step that fails with a temporary error is retried with backoff:
+      rate limits (HTTP 429) for any action; 5xx errors and timeouts only for
+      actions that are safe to repeat (repeat_safe).
+    - A step interrupted by a stop is repeated if it is safe to repeat;
+      otherwise the run waits for a person (needs_attention): retry the step,
+      skip it, or stop the run.
+    - once_per_incident is enforced by a unique key, so two events at the same
+      moment cannot both run it.
+
+    submit(fn, run_id) is how new work is started: by default it wakes the
+    workers; tests pass lambda fn, *a: fn(*a) to run inline."""
+
     def __init__(self, *, workflows, service, session=None, submit: Callable | None = None,
-                 clock: Callable[[], datetime] | None = None, env=None):
+                 clock: Callable[[], datetime] | None = None, env=None, workers: int = 4,
+                 jitter: Callable[[], float] | None = None):
         if session is None:
             import requests
 
@@ -851,9 +988,15 @@ class WorkflowEngine:
         self.session = session
         self.env = os.environ if env is None else env
         self.clock = clock or (lambda: datetime.now(timezone.utc))
-        if submit is None:
-            submit = ThreadPoolExecutor(max_workers=4, thread_name_prefix="workflow").submit
-        self.submit = submit
+        self.jitter = jitter or (lambda: random.uniform(0.8, 1.2))
+        self.workers = workers
+        self.instance = f"{socket.gethostname()[:30]}:{os.getpid()}:{secrets.token_hex(3)}"
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._maintenance = threading.Lock()
+        self._last_maintenance = 0.0
+        self._threads: list[threading.Thread] = []
+        self.submit = submit if submit is not None else (lambda fn, *a: self._wake.set())
 
     def get(self, workflow_id: str) -> Workflow | None:
         return next((w for w in self.workflows if w.id == workflow_id), None)
@@ -865,22 +1008,52 @@ class WorkflowEngine:
     def context(incident: dict | None, event: dict, wf: Workflow) -> dict:
         return {"incident": incident or {}, "event": event, "workflow": {"id": wf.id, "name": wf.name}}
 
+    # ---- queueing ------------------------------------------------------------------------------
+
+    def _run_row(self, wf: Workflow, ctx: dict, trigger: str, incident_id, actor) -> dict:
+        return {"workflow_id": wf.id, "trigger": trigger, "incident_id": incident_id, "actor": actor,
+                "started_at": self.clock(), "definition": _definition(wf), "context": _jsonable(ctx),
+                "once_key": f"{wf.id}:{incident_id}" if wf.once_per_incident and incident_id else None}
+
+    def _queue(self, rows: list[dict], event_id=None) -> list[int]:
+        created = self.repo.enqueue_runs(rows, event_id=event_id, at=self.clock())
+        for run_id in created:
+            self.submit(self._process, run_id)
+        return created
+
     def on_event(self, payload: dict) -> None:
-        """EventBus subscriber. Workflow-made changes never trigger workflows."""
-        if str(payload.get("actor") or "").startswith(ACTOR_PREFIX) or not payload.get("incident"):
-            return
-        event = {"type": payload["type"], "actor": payload.get("actor"), "data": payload.get("data") or {}}
-        for wf in self.workflows:
-            if not wf.enabled or payload["type"] not in wf.triggers:
-                continue
-            ctx = self.context(payload["incident"], event, wf)
-            if conditions_hold(wf.match, wf.rules, ctx) and not self._already_ran(wf, payload["incident"]["id"]):
-                self.submit(self._run, wf, ctx, payload["type"], payload.get("id"), payload["incident"]["id"],
-                            payload.get("actor"))
+        """EventBus subscriber (also used to re-dispatch events after a crash).
+        Workflow-made changes never trigger workflows."""
+        rows = []
+        incident = payload.get("incident")
+        if incident and not str(payload.get("actor") or "").startswith(ACTOR_PREFIX):
+            event = {"type": payload["type"], "actor": payload.get("actor"), "data": payload.get("data") or {}}
+            for wf in self.workflows:
+                if not wf.enabled or payload["type"] not in wf.triggers:
+                    continue
+                ctx = self.context(incident, event, wf)
+                if conditions_hold(wf.match, wf.rules, ctx) and not self._already_ran(wf, incident["id"]):
+                    rows.append(self._run_row(wf, ctx, payload["type"], incident["id"], payload.get("actor")))
+        if payload.get("id") is not None or rows:
+            self._queue(rows, payload.get("id"))
+
+    def dispatch_pending(self) -> int:
+        """Queue runs for events that were stored but never dispatched (the
+        process stopped in between). Events older than STALE_EVENTS are marked
+        handled without running anything."""
+        now = self.clock()
+        skipped = self.repo.skip_stale_events(now - STALE_EVENTS, now)
+        if skipped:
+            log.warning("Skipped workflows for %d event(s) older than %s that were never dispatched",
+                        skipped, STALE_EVENTS)
+        count = 0
+        for event in self.repo.undispatched_events(now - STALE_EVENTS):
+            self.on_event(ev.payload_from_stored(event))
+            count += 1
+        return count
 
     def run_scheduled(self, wf: Workflow, incident_id: int) -> bool:
-        """Called by the scheduler when a scheduled workflow is due. Runs inline
-        (the scheduler has its own thread). True if it ran."""
+        """Called by the scheduler when a scheduled workflow is due. Queues a run; True if it did."""
         inc = self.repo.get(incident_id)
         if inc is None or not inc.is_open:
             return False
@@ -888,8 +1061,7 @@ class WorkflowEngine:
         ctx = self.context(incident, {"type": SCHEDULE, "actor": "scheduler", "data": {}}, wf)
         if not conditions_hold(wf.match, wf.rules, ctx) or self._already_ran(wf, inc.id):
             return False
-        self._run(wf, ctx, SCHEDULE, None, inc.id, "scheduler")
-        return True
+        return bool(self._queue([self._run_row(wf, ctx, SCHEDULE, inc.id, "scheduler")]))
 
     def _already_ran(self, wf: Workflow, incident_id: int) -> bool:
         if not wf.once_per_incident:
@@ -905,40 +1077,215 @@ class WorkflowEngine:
         ctx = self.context(incident, {"type": MANUAL, "actor": actor, "data": {}}, wf)
         if not conditions_hold(wf.match, wf.rules, ctx):
             return f"*{messages.escape(wf.name)}* does not apply to this incident (its conditions are not met)."
-        if self._already_ran(wf, inc.id):
+        if self._already_ran(wf, inc.id) or not self._queue([self._run_row(wf, ctx, MANUAL, inc.id, actor)]):
             return f"*{messages.escape(wf.name)}* runs once per incident and has already run here."
-        self.submit(self._run, wf, ctx, MANUAL, None, inc.id, actor)
         return f"Running *{messages.escape(wf.name)}*."
 
-    def _run(self, wf: Workflow, ctx: dict, trigger: str, event_id, incident_id, triggered_by) -> int:
-        """Run the steps in order. A failed step stops the run unless it has
-        continue_on_error. Status: succeeded | partial (a step failed but the
-        run went on) | failed."""
-        run_id = self.repo.start_run(workflow_id=wf.id, trigger=trigger, event_id=event_id, incident_id=incident_id,
-                                     actor=triggered_by, at=self.clock())
+    # ---- executing -----------------------------------------------------------------------------
+
+    def _process(self, run_id: int) -> bool:
+        """Claim a queued run and execute it. False if another worker has it, or it is not due."""
+        owner = f"{self.instance}:{secrets.token_hex(4)}"
+        now = self.clock()
+        if not self.repo.claim_run(run_id, owner, now=now, lease_until=now + LEASE):
+            return False
+        try:
+            self._execute(run_id, owner)
+        except Exception:
+            # A bug, or the database went away: leave the lease to expire, and recovery takes it from there.
+            log.exception("Workflow run %s stopped unexpectedly", run_id)
+        return True
+
+    def _execute(self, run_id: int, owner: str) -> None:
+        run = self.repo.get_run(run_id)
+        steps = (run.definition or {}).get("steps") or []
+        ctx = run.context or {}
+        entries = [dict(e) for e in (run.steps or [])]
         # Each run gets its own scope, so concurrent runs never share an actor.
         scope = SimpleNamespace(service=self.service, session=self.session, env=self.env,
-                                actor=ACTOR_PREFIX + wf.id)
-        entries, failed, had_errors = [], False, False
-        for i, step in enumerate(wf.steps):
-            entry = {"step": i, "action": step.action, "name": step.name}
+                                actor=ACTOR_PREFIX + run.workflow_id)
+        i, failed = run.next_step, False
+        while i < len(steps):
+            if self._stop.is_set():  # shutting down: hand the run back, it resumes at this step
+                self.repo.save_run(run_id, owner, status="queued", steps=entries, next_step=i,
+                                   available_at=None, lease_owner=None, lease_until=None)
+                return
+            step = steps[i]
+            entry = entries[i] if i < len(entries) else {"step": i, "action": step["action"],
+                                                         "name": step.get("name", "")}
+            entry["attempts"] = int(entry.get("attempts", 0)) + 1
+            entry["status"] = "running"
+            for stale in ("error", "retry_at"):
+                entry.pop(stale, None)
+            entries[i:i + 1] = [entry]
+            now = self.clock()
+            # Checkpoint before acting: if the process stops now, recovery knows this step was in flight.
+            if not self.repo.save_run(run_id, owner, steps=entries, next_step=i, lease_until=now + LEASE):
+                log.warning("Workflow run %s: lost its lease before step %d; another worker took over", run_id, i)
+                return
             try:
-                entry["detail"] = ACTIONS[step.action].run(scope, ctx, step.params, incident_id)
+                spec = ACTIONS.get(step["action"])
+                if spec is None:
+                    raise StepError(f"unknown action {step['action']!r}")
+                entry["detail"] = spec.run(scope, ctx, step.get("params") or {}, run.incident_id)
                 entry["status"] = "succeeded"
             except Exception as exc:
+                kind, retry_after = failure_kind(exc)
                 reason = _slack_code(exc) if getattr(exc, "response", None) is not None else (str(exc) or type(exc).__name__)
-                entry["status"], entry["error"] = "failed", reason[:500]
-                log.warning("Workflow %s step %d (%s) failed: %s", wf.id, i, step.action, reason)
-                entries.append(entry)
-                if step.continue_on_error:
-                    had_errors = True
-                    continue
-                failed = True
-                break
-            entries.append(entry)
+                entry["error"] = reason[:500]
+                log.warning("Workflow %s step %d (%s) failed: %s", run.workflow_id, i, step["action"], reason)
+                retries = step.get("retries")
+                retries = DEFAULT_RETRIES if retries is None else retries
+                if (kind == "refused" or (kind == "transient" and repeat_safe(step))) and entry["attempts"] <= retries:
+                    delay = BACKOFF[min(entry["attempts"] - 1, len(BACKOFF) - 1)] * self.jitter()
+                    delay = max(delay, min(retry_after or 0, MAX_WAIT))
+                    when = self.clock() + timedelta(seconds=delay)
+                    entry["status"], entry["retry_at"] = "retrying", when.isoformat()
+                    self.repo.save_run(run_id, owner, status="queued", steps=entries, next_step=i, available_at=when,
+                                       lease_owner=None, lease_until=None)
+                    return
+                entry["status"] = "failed"
+                if not step.get("continue_on_error"):
+                    failed = True
+                    break
+            i += 1
+            if not self.repo.save_run(run_id, owner, steps=entries, next_step=i, lease_until=self.clock() + LEASE):
+                return
+        self._finish(run_id, owner, entries, i, failed)
+
+    def _finish(self, run_id: int, owner: str, entries: list, next_step: int, failed: bool) -> None:
+        had_errors = any(e.get("status") == "failed" for e in entries)
         status = "failed" if failed else ("partial" if had_errors else "succeeded")
-        self.repo.finish_run(run_id, status=status, steps=entries, at=self.clock())
-        return run_id
+        values = {"status": status, "steps": entries, "next_step": next_step, "finished_at": self.clock(),
+                  "lease_owner": None, "lease_until": None, "available_at": None}
+        if failed:
+            values["once_key"] = None  # a failed run does not count: the workflow may run again
+        self.repo.save_run(run_id, owner, **values)
+
+    def run_due(self, limit: int = 10) -> int:
+        """Execute queued runs that are due (retries whose backoff has passed). Returns how many ran."""
+        return sum(1 for run_id in self.repo.due_run_ids(self.clock(), limit) if self._process(run_id))
+
+    # ---- recovery ------------------------------------------------------------------------------
+
+    def recover(self) -> int:
+        """Take back runs whose worker stopped checking in (the process died or
+        hung). A step that was in flight is repeated if it is safe to repeat;
+        otherwise the run waits for a person. Returns how many were recovered."""
+        count = 0
+        for run in self.repo.expired_runs(self.clock()):
+            entries = [dict(e) for e in (run.steps or [])]
+            steps = (run.definition or {}).get("steps") or []
+            i = run.next_step
+            in_flight = i < len(entries) and entries[i].get("status") == "running"
+            if in_flight and not (i < len(steps) and repeat_safe(steps[i])):
+                entries[i]["status"] = "unknown"
+                entries[i]["error"] = ("FirstResponder stopped while this step was running, so it may or may not "
+                                       "have happened. Check, then retry or skip it.")
+                if self.repo.update_run_if(run.id, where_status="running", where_owner=run.lease_owner,
+                                           status="needs_attention", steps=entries, lease_owner=None,
+                                           lease_until=None):
+                    count += 1
+                    self._flag(run, entries[i])
+                continue
+            if in_flight:
+                entries[i]["status"] = "retrying"
+                entries[i]["error"] = "FirstResponder stopped during this step; repeating it (it is safe to repeat)."
+            if self.repo.update_run_if(run.id, where_status="running", where_owner=run.lease_owner, status="queued",
+                                       steps=entries, available_at=None, lease_owner=None, lease_until=None):
+                count += 1
+                self.submit(self._process, run.id)
+        return count
+
+    def _flag(self, run, entry: dict) -> None:
+        """Tell the incident that a run needs a decision (best effort)."""
+        if not run.incident_id:
+            return
+        name = (run.definition or {}).get("name") or run.workflow_id
+        text = (f"Workflow \"{name}\" needs attention: step {entry.get('step', 0) + 1} ({entry.get('action')}) was "
+                "interrupted and may or may not have happened. Retry it, skip it or stop the run under "
+                "Workflow runs in the web UI.")
+        try:
+            self.repo.add_event(run.incident_id, "error", ACTOR_PREFIX + run.workflow_id, text, self.clock())
+            inc = self.repo.get(run.incident_id)
+            if inc is not None and inc.channel_id:
+                self.service.slack.chat_postMessage(channel=inc.channel_id, text=f":warning: {messages.escape(text)}")
+        except Exception:
+            log.exception("Could not report workflow run %s needing attention", run.id)
+
+    def resolve(self, run_id: int, decision: str, actor: str) -> str:
+        """A person's decision on a run that needs attention: retry the
+        interrupted step, skip it (treat it as done) and go on, or stop the run."""
+        if decision not in ("retry", "skip", "stop"):
+            raise ValueError("decision must be retry, skip or stop")
+        run = self.repo.get_run(run_id)
+        if run is None or run.status != "needs_attention":
+            raise ValueError("This run is not waiting for a decision.")
+        entries = [dict(e) for e in (run.steps or [])]
+        i = run.next_step
+        entry = entries[i] if i < len(entries) else {"step": i}
+        entry["decision"] = f"{decision} by {actor}"
+        entries[i:i + 1] = [entry]
+        if decision == "stop":
+            entry["status"] = "failed"
+            ok = self.repo.update_run_if(run_id, where_status="needs_attention", status="failed", steps=entries,
+                                         finished_at=self.clock(), once_key=None)
+            return "Stopped the run." if ok else "The run changed in the meantime; reload and try again."
+        if decision == "retry":
+            entry["status"], next_step = "retrying", i
+        else:
+            entry["status"], next_step = "skipped", i + 1
+        entry.pop("error", None)
+        ok = self.repo.update_run_if(run_id, where_status="needs_attention", status="queued", steps=entries,
+                                     next_step=next_step, available_at=None)
+        if not ok:
+            return "The run changed in the meantime; reload and try again."
+        self.submit(self._process, run_id)
+        return "Retrying the step." if decision == "retry" else "Skipped the step; the run goes on."
+
+    # ---- worker threads ------------------------------------------------------------------------
+
+    def maintenance(self) -> None:
+        """Recover expired leases and dispatch events a crash left behind."""
+        if not self._maintenance.acquire(blocking=False):
+            return
+        try:
+            self.recover()
+            self.dispatch_pending()
+        except Exception:
+            log.exception("Workflow maintenance failed")
+        finally:
+            self._last_maintenance = time.monotonic()
+            self._maintenance.release()
+
+    def _work(self) -> None:
+        while not self._stop.is_set():
+            if time.monotonic() - self._last_maintenance >= MAINTENANCE_EVERY:
+                self.maintenance()
+            try:
+                ran = self.run_due(limit=1)
+            except Exception:
+                log.exception("Workflow worker failed")
+                ran = 0
+            if not ran:
+                self._wake.wait(1.0)
+                self._wake.clear()
+
+    def start(self) -> None:
+        self._stop.clear()
+        self.maintenance()
+        for n in range(self.workers):
+            thread = threading.Thread(target=self._work, name=f"workflow-{n}", daemon=True)
+            thread.start()
+            self._threads.append(thread)
+
+    def stop(self, timeout: float = 15.0) -> None:
+        """Stop taking runs; runs in progress finish their current step and are handed back."""
+        self._stop.set()
+        self._wake.set()
+        for thread in self._threads:
+            thread.join(timeout)
+        self._threads = []
 
     def dry_run(self, wf: Workflow, incident: dict, trigger: str, data: dict | None = None) -> dict:
         """What the workflow would do, without doing it: each rule's result and

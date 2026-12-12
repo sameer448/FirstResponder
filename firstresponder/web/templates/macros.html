@@ -98,3 +98,23 @@
 </template>
 <div class="actions"><button class="btn small" data-add-row="{{ id }}">{{ icon('plus', 'sm') }} Add link</button></div>
 {%- endmacro %}
+
+{# A workflow run's status, and for a run waiting for a person, the three decisions. #}
+{% macro run_status(r) -%}
+{%- set tone = {'succeeded': 'ok', 'partial': 'warn', 'needs_attention': 'warn', 'failed': 'err',
+                'interrupted': 'err'}.get(r.status, '') -%}
+{%- set retrying = r.status == 'queued' and (r.steps | selectattr('status', 'equalto', 'retrying') | list) -%}
+<span class="pill {{ tone }}">{{ 'retrying' if retrying else r.status | replace('_', ' ') }}</span>
+{%- endmacro %}
+
+{% macro run_steps(r) -%}
+{% for s in r.steps %}<div>{{ s.get('action') }}: {{ s.get('status') }}{% if s.get('attempts', 1) > 1 %} (attempt {{ s.get('attempts') }}){% endif %}{% if s.get('detail') or s.get('error') %} <span class="muted">({{ s.get('detail') or s.get('error') }})</span>{% endif %}{% if s.get('retry_at') and s.get('status') == 'retrying' %} <span class="muted">next try {{ s.get('retry_at') | local }}</span>{% endif %}{% if s.get('decision') %} <span class="muted">· {{ s.get('decision') }}</span>{% endif %}</div>{% endfor %}
+{% if r.status == 'needs_attention' and view.can('responder') %}
+<form method="post" action="/runs/{{ r.id }}/resolve" class="inline run-decision">
+  {{ csrf_field() }}
+  <button class="btn small" name="decision" value="retry" title="Do the interrupted step again">Retry step</button>
+  <button class="btn small" name="decision" value="skip" title="It already happened: go on with the next step">Skip step</button>
+  <button class="btn small danger" name="decision" value="stop" title="Stop the run here">Stop run</button>
+</form>
+{% endif %}
+{%- endmacro %}

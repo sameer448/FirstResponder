@@ -4,6 +4,7 @@
   update is update_overdue_minutes late (and a note is posted in the channel);
 - scheduled workflows (triggers: [schedule]): every N minutes while an
   incident is open, or once N minutes after it was declared or last updated.
+  The scheduler only queues the run; the workflow workers execute it.
 
 Everything it decides is based on the database (workflow runs and events),
 so a restart neither repeats nor skips anything."""
