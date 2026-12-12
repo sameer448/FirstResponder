@@ -11,4 +11,5 @@ PyYAML>=6.0,<7
 Jinja2>=3.1,<4
 ruamel.yaml>=0.18,<0.19
 python-multipart>=0.0.9
+anthropic>=1.17,<2      # optional AI assistance (ai.provider)
 tzdata>=2024.1

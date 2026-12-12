@@ -51,6 +51,8 @@ class Scheduler:
                         did["runs"].append((wf.id, inc.id))
             except Exception:
                 log.exception("Scheduler failed for incident %s", inc.id)
+        if getattr(self.service, "retros", None) is not None:
+            did["retros"] = self.service.retros.tick()
         return did
 
     def due(self, wf, inc, now: datetime) -> bool:

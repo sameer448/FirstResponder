@@ -16,6 +16,10 @@
           <select id="f-{{ key }}" name="{{ key }}"><option value="">None</option>
             {% for t in config.incident_types %}<option value="{{ t.slug }}" {{ 'selected' if values[key] == t.slug }}>{{ t.name }}</option>{% endfor %}
           </select>
+        {% elif kind.startswith('choice:') %}
+          <select id="f-{{ key }}" name="{{ key }}">
+            {% for opt in kind[7:].split(',') %}<option {{ 'selected' if values[key] == opt }}>{{ opt }}</option>{% endfor %}
+          </select>
         {% elif kind == 'tz' %}
           <select id="f-{{ key }}" name="{{ key }}">
             {% for tz in timezones %}<option {{ 'selected' if values[key] == tz }}>{{ tz }}</option>{% endfor %}

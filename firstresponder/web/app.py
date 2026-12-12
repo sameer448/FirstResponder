@@ -589,11 +589,15 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
                    runs=repo.runs(incident_id=inc.id, limit=50), itype=cfg().incident_type(inc.type_slug))
         if tab == "retro":
             ctx["retro"] = build_retro(inc)
+            ctx["retro_row"] = repo.retro_for(inc.id)
+            ctx["retro_responses"] = repo.retro_responses(ctx["retro_row"].id) if ctx["retro_row"] else []
         return render(request, view, "incident.html", **ctx)
 
     def build_retro(inc) -> str:
+        r = repo.retro_for(inc.id)
         return retro.build(inc, config=cfg(), roles=repo.roles(inc.id), events=repo.events(inc.id),
-                           tasks=repo.tasks(inc.id), person=lambda u: people.name(u) or "unassigned", now=clock())
+                           tasks=repo.tasks(inc.id), person=lambda u: people.name(u) or "unassigned", now=clock(),
+                           retro=r, responses=repo.retro_responses(r.id) if r else ())
 
     @page("/incidents/{incident_id:int}/retro.md")
     def retro_download(request, view, incident_id: int):
@@ -776,6 +780,20 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
              "Optional, e.g. audit.jsonl next to the config, for your SIEM to collect."),
             ("audit.log_views", "bool", "Record who opens which incident", ""),
         ]),
+        ("Retrospectives", [
+            ("retrospectives.ask_on_resolve", "bool", "Ask whether to run a retrospective when an incident is resolved",
+             "Severities listed under retrospectives.required_for (Edit as YAML) start one automatically."),
+            ("retrospectives.collect_hours", "int", "Input stays open for (hours)",
+             "Then the answers are summarized into proposed follow-ups."),
+            ("retrospectives.remind_after_hours", "int", "Remind people who have not answered after (hours)", ""),
+        ]),
+        ("AI assistance", [
+            ("ai.provider", "choice:none,anthropic,bedrock", "Provider",
+             "none turns it off. anthropic needs ANTHROPIC_API_KEY in .env; bedrock uses the host's AWS credentials."),
+            ("ai.model", "text", "Model", "Default claude-opus-5-5."),
+            ("ai.aws_region", "text", "AWS region (Bedrock)", "e.g. us-east-1"),
+            ("ai.send_private_incidents", "bool", "Also use AI on private incidents", "Off by default."),
+        ]),
     ]
 
     def general_values() -> dict:
@@ -791,6 +809,11 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
             "web.public_url": c.web.public_url or "", "web.session_hours": c.web.session_hours,
             "update_overdue_minutes": c.update_overdue_minutes, "audit.file": c.audit.file or "",
             "audit.log_views": c.audit.log_views,
+            "retrospectives.ask_on_resolve": c.retrospectives.ask_on_resolve,
+            "retrospectives.collect_hours": c.retrospectives.collect_hours,
+            "retrospectives.remind_after_hours": c.retrospectives.remind_after_hours,
+            "ai.provider": c.ai.provider, "ai.model": c.ai.model, "ai.aws_region": c.ai.aws_region or "",
+            "ai.send_private_incidents": c.ai.send_private_incidents,
         }
 
     @page("/settings", "admin")

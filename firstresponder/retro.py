@@ -32,7 +32,7 @@ def _md(text) -> str:
 
 
 def build(inc, *, config, roles: dict, events, tasks, person: Callable[[str | None], str],
-          now: datetime) -> str:
+          now: datetime, retro=None, responses=()) -> str:
     ident = f"{config.identifier_prefix}-{inc.id}"
     tz = config.tz
 
@@ -98,17 +98,25 @@ def build(inc, *, config, roles: dict, events, tasks, person: Callable[[str | No
             lines.append(f"- [{'x' if t.is_done else ' '}] {_md(t.title)}" + (f" ({_md(', '.join(meta))})" if meta else ""))
     else:
         lines.append("_No tasks were recorded._")
-    lines += [
-        "",
-        "## Discussion",
-        "",
-        "### What went well?",
-        "",
-        "### What could have gone better?",
-        "",
-        "### Where did we get lucky?",
-        "",
-        "### What will we change? (add each as a task)",
-        "",
-    ]
+    summary = (retro.summary or {}) if retro is not None else {}
+    if retro is not None and retro.status == "skipped":
+        lines += ["", "## Retrospective", "", f"Not held: {_md(retro.skipped_reason)}", ""]
+        return "\n".join(lines)
+    if summary.get("summary"):
+        lines += ["", "## Summary" + (" (drafted by AI, reviewed by the team)" if summary.get("ai") else ""), "",
+                  _md(summary["summary"]), ""]
+        for title, key in (("Went well", "went_well"), ("To improve", "to_improve")):
+            if summary.get(key):
+                lines += [f"### {title}", ""] + [f"- {_md(i)}" for i in summary[key]] + [""]
+    if responses:
+        lines += ["", "## What people said", ""]
+        for q in config.retrospectives.questions:
+            said = [(r.user_id, (r.answers or {}).get(q.slug)) for r in responses if (r.answers or {}).get(q.slug)]
+            if said:
+                lines += [f"### {_md(q.prompt)}", ""]
+                lines += [f"- **{_md(person(u))}:** {_md(a).replace(chr(10), ' ')}" for u, a in said] + [""]
+        return "\n".join(lines)
+    lines += ["", "## Discussion", ""]
+    for q in config.retrospectives.questions:
+        lines += [f"### {_md(q.prompt)}", ""]
     return "\n".join(lines)
