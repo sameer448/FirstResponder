@@ -1,4 +1,5 @@
 {% extends "settings/_layout.html" %}
+{% set editor = True %}
 {% from "macros.html" import csrf_field with context %}
 {% block settings %}
 <form class="card" method="post" action="/settings/workflows/{{ name }}">
@@ -12,7 +13,7 @@
   <div class="field"><textarea class="code" name="text" spellcheck="false">{{ text }}</textarea>
     <div class="help">Triggers: {{ triggers | join(', ') }}. Actions: {{ actions | join(', ') }}. See the README for the full reference.</div></div>
   <div class="actions">
-    <button class="btn primary" name="do" value="save">Save and load</button>
+    {% if not managed %}<button class="btn primary" name="do" value="save">Save and load</button>{% endif %}
     <button class="btn" name="do" value="check">Check only</button>
     <span class="muted small">Test against</span>
     <select name="incident" class="grow">

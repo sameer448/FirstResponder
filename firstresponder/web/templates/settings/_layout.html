@@ -3,7 +3,13 @@
 {% block crumbs %}<span class="here">Settings</span>{% endblock %}
 {% block body %}
 <div class="head"><div><h1>Settings</h1>
-  <div class="muted">Saved to <code>firstresponder.yaml</code> and applied at once. Every change is kept in History.</div></div></div>
+  {% if managed %}<div class="muted">Read-only here: managed in git and deployed by your pipeline.</div>
+  {% else %}<div class="muted">Saved to <code>firstresponder.yaml</code> and applied at once. Every change is kept in History.</div>{% endif %}</div></div>
+{% set yaml_backed = section in ('general', 'catalog', 'types', 'fields', 'webhooks', 'alerts', 'yaml', 'history') or (section == 'workflows' and not editor) %}
+{% if managed and (yaml_backed or section == 'workflows') %}
+<div class="flash warn managed">{{ managed.message }}
+  {% if managed.repository %}<a href="{{ managed.repository }}" target="_blank" rel="noopener noreferrer">Open the config repository</a>{% endif %}</div>
+{% endif %}
 <div class="settings">
   <nav class="subnav">
     {% for key, label in [('general', 'General'), ('catalog', 'Severities, statuses, roles'), ('types', 'Incident types'), ('fields', 'Custom fields'), ('workflows', 'Workflows')] %}
@@ -15,6 +21,6 @@
     {% for key, label in [('users', 'Users and sign-in'), ('audit', 'Audit log'), ('history', 'Settings history'), ('yaml', 'Edit as YAML')] %}
     <a href="/settings/{{ key }}" class="{{ 'on' if section == key }}">{{ label }}</a>{% endfor %}
   </nav>
-  <div>{% block settings %}{% endblock %}</div>
+  <div>{% if managed and yaml_backed %}<fieldset class="ro" disabled>{% endif %}{% block settings %}{% endblock %}{% if managed and yaml_backed %}</fieldset>{% endif %}</div>
 </div>
 {% endblock %}

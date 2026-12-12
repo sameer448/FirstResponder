@@ -26,7 +26,7 @@
     </tbody>
   </table>
 </div>
-<form class="card" method="post" action="/settings/sso">
+<form class="card" method="post" action="/settings/sso"><fieldset class="ro" {{ 'disabled' if managed }}>
   {{ csrf_field() }}
   <h2>Single sign-on</h2>
   <p class="muted">Sign in with Slack, Okta, Microsoft Entra ID, Google or any OpenID Connect provider. People get an account the first time they sign in.
@@ -51,8 +51,9 @@
     <div class="field"><label for="sr">New people get</label><select id="sr" name="default_role">{% for r in roles %}<option {{ 'selected' if (sso and sso.default_role == r) or (not sso and r == 'viewer') }}>{{ r }}</option>{% endfor %}</select></div>
   </div>
   <label class="check"><input type="checkbox" name="password_login" {{ 'checked' if password_login }}> Keep local password accounts (recommended as a break-glass way in)</label>
+  {% if managed %}<p class="muted small">Sign-in settings live in firstresponder.yaml, so they change through a pull request.</p>{% endif %}
   <div class="actions"><button class="btn primary">Save sign-in settings</button></div>
-</form>
+</fieldset></form>
 
 <form class="card" method="post" action="/settings/users">
   {{ csrf_field() }}

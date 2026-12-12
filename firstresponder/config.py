@@ -98,6 +98,26 @@ class WebSettings:
 
 
 @dataclass(frozen=True)
+class ManagedBy:
+    """Where settings are changed. git: firstresponder.yaml and the workflows are
+    read-only in the web console; changes go through pull requests and the pipeline."""
+
+    source: str = "web"                 # web | git
+    repository: str | None = None       # e.g. https://github.com/acme/firstresponder-config
+    branch: str = "main"
+
+    @property
+    def git(self) -> bool:
+        return self.source == "git"
+
+    @property
+    def message(self) -> str:
+        where = f" to {self.repository} ({self.branch})" if self.repository else ""
+        return (f"Managed in git: settings and workflows change through a pull request{where}, "
+                "and the pipeline checks and deploys them.")
+
+
+@dataclass(frozen=True)
 class FormDef:
     """A custom form: a named set of custom fields collected at any point of an incident."""
 
@@ -261,6 +281,7 @@ class Config:
     audit: AuditSettings = field(default_factory=AuditSettings)
     retrospectives: RetroSettings = field(default_factory=RetroSettings)
     ai: AiSettings = field(default_factory=AiSettings)
+    managed_by: ManagedBy = field(default_factory=ManagedBy)
     forms: tuple[FormDef, ...] = ()
     form_layout: dict = field(default_factory=dict)   # "declare" | "update" | "resolve" -> FormLayout
 
@@ -318,6 +339,7 @@ _TOP_KEYS = {
     "incident_types", "default_incident_type", "default_next_update_minutes", "reminder_minutes_before",
     "pin_kickoff_message", "zoom", "default_bookmarks", "webhooks", "api", "web", "custom_fields", "workflows_dir",
     "audit", "alert_sources", "update_overdue_minutes", "retrospectives", "ai", "forms", "form_layout",
+    "managed_by",
 }
 _FIELD_KEYS = {"slug", "name", "type", "forms", "required", "options", "description", "show_when",
                "show_on_pinned_message"}
@@ -516,6 +538,20 @@ def _web(raw) -> WebSettings:
         sso=sso,
         password_login=password_login,
     )
+
+
+def _managed_by(raw) -> ManagedBy:
+    raw = _mapping(raw, "managed_by")
+    if set(raw) - {"source", "repository", "branch"}:
+        raise ConfigError(f"managed_by: unknown keys {sorted(set(raw) - {'source', 'repository', 'branch'})}")
+    source = str(raw.get("source", "web"))
+    if source not in ("web", "git"):
+        raise ConfigError("managed_by.source must be web or git")
+    repo = str(raw.get("repository") or "").strip() or None
+    if repo and not repo.startswith("https://"):
+        raise ConfigError("managed_by.repository must be an https:// link to the config repository")
+    branch = str(raw.get("branch") or "main").strip()
+    return ManagedBy(source=source, repository=repo, branch=branch)
 
 
 _FORM_ID = re.compile(r"^[a-z][a-z0-9-]{0,39}$")
@@ -921,6 +957,7 @@ def parse_config(data) -> Config:
         web=_web(data.get("web")),
         audit=_audit(data.get("audit")),
         retrospectives=_retros(data.get("retrospectives"), severities),
+        managed_by=_managed_by(data.get("managed_by")),
         forms=_forms(data.get("forms"), custom, types, severities),
         form_layout=_form_layout(data.get("form_layout"), custom),
         ai=_ai(data.get("ai")),

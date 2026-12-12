@@ -648,7 +648,9 @@ restart loses nothing.
 **Managing settings and workflows through git and CI/CD** (pull requests,
 required approvals, automatic validation, staged deploys with automatic
 rollback): see [docs/config-as-code.md](docs/config-as-code.md) and the starter
-files in [examples/config-as-code/](examples/config-as-code).
+files in [examples/config-as-code/](examples/config-as-code), including a
+deploy to AWS ECS (Fargate), for GitHub or GitLab. Set `managed_by: {source: git, repository: ...}`
+to make the settings pages read-only, so the pipeline is the only way in.
 
 Put `firstresponder.yaml` and your `workflows/` folder in a `config/`
 folder (the web UI saves changes there, so it is mounted writable). Copy

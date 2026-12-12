@@ -1,0 +1,25 @@
+# When the materiality form (forms: in firstresponder.yaml) records "Yes", tell
+# the general counsel and the CISO, and give the lead a task to start the
+# disclosure. Requested by request-materiality.yaml on SEV1 security incidents.
+id: material-escalation
+name: Material incident - escalate to legal
+triggers: [form.submitted]
+when:
+  rules:
+    - {field: event.data.form, is: materiality}
+    - {field: incident.custom_fields.material, is: "Yes"}
+steps:
+  - action: slack.dm
+    users: [U0000GCOUN, U0000CISO1]   # replace with real Slack IDs
+    text: >-
+      {{ incident.identifier }} {{ incident.name }} was assessed as material by
+      {{ event.actor | mention }}. Form 8-K Item 1.05 allows four business days from
+      this decision. Channel: {{ incident.slack_channel.id | channel }}
+  - action: slack.invite
+    users: [U0000GCOUN]
+  - action: incident.add_task
+    title: Draft the Form 8-K Item 1.05 disclosure with Legal
+    assignee: "{{ incident.lead }}"
+    due_in_hours: 72
+  - action: incident.add_note
+    text: "Materiality: material. Legal and the CISO were notified."
