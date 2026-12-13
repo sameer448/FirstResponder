@@ -83,6 +83,17 @@ class Event(Base):
     dispatched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
 
 
+class AppState(Base):
+    """Small key/value settings the app keeps for itself, such as the Getting
+    started checklist's progress. Settings people edit live in firstresponder.yaml."""
+
+    __tablename__ = "app_state"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[dict | list | str | bool | None] = mapped_column(JSON, nullable=True)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class WebhookDelivery(Base):
     """Outbox row: one event to send to one webhook, retried until it succeeds or gives up."""
 
@@ -517,6 +528,19 @@ class Repository:
             for attr in ("started_at", "finished_at", "available_at", "lease_until"):
                 setattr(run, attr, _utc(getattr(run, attr)))
         return run
+
+    def get_state(self, key: str, default=None):
+        with self._session() as s:
+            row = s.get(AppState, key)
+            return default if row is None or row.value is None else row.value
+
+    def set_state(self, key: str, value, at: datetime | None = None) -> None:
+        with self._session.begin() as s:
+            row = s.get(AppState, key)
+            if row is None:
+                s.add(AppState(key=key, value=value, updated_at=at))
+            else:
+                row.value, row.updated_at = value, at
 
     def runs_with_status(self, statuses, limit: int = 200) -> list[WorkflowRun]:
         with self._session() as s:

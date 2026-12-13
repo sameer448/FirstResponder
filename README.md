@@ -154,31 +154,41 @@ docker compose logs firstresponder        # shows the setup address and code
 ```
 
 The first time it starts, FirstResponder opens a **setup page in your
-browser** instead of the bot. It prints the address (http://localhost:8080,
-or the next free port if 8080 is taken) and a **one-time setup code**, so
-only the person installing it can complete setup. About five minutes:
+browser**. It prints the address (http://localhost:8080, or the next free
+port if 8080 is taken) and a **one-time setup code**, so only the person
+installing it can complete setup. There are two steps:
 
 1. **Connect Slack:** a button creates the Slack app with everything filled
    in (from `slack_manifest.yaml`). Generate the app-level token, install the
    app, and paste the two tokens. They are checked with Slack straight away,
    permissions included, and anything wrong is explained.
-2. **Choose a starter:**
-   - **General:** service outage, security, data or privacy, other.
-   - **Security team:** adds phishing, compromised account, ransomware and
-     data breach, a Legal role, breach-assessment and materiality forms, and
-     a workflow that escalates material incidents to Legal.
-3. **Who responds:** for each kind of incident, choose who is invited to its
-   channel, picked from your Slack workspace or by email. Leave any of them
-   empty: the person who declares is always invited, and you can change it
-   under **Settings → Incident types**. Plus your time zone.
-4. **Your account:** the first web UI administrator (your own user name and
-   password), and you in Slack, for a welcome message.
-5. **Review and finish:** FirstResponder saves the settings,
-   `workflows/` and `.env` (never overwriting files you already have), then
-   starts. The page moves on to sign-in.
+2. **Create your login:** the first administrator of the web console.
 
-Then, in Slack, type **`/ir drill`** for a practice incident, or **`/ir`** for
-a real one.
+FirstResponder then starts with the general starter (service outage,
+security, data or privacy, other) and your browser's time zone, and the page
+moves on to sign-in.
+
+### Getting started checklist
+
+The dashboard then shows a **Getting started** checklist to administrators,
+done in any order:
+
+- **Run a practice incident:** starts a drill from the web UI, with you
+  leading. Tick **This is me** to link your login to your Slack account and
+  get a short guide in Slack.
+- **Create an #incidents channel:** one click; incident announcements go
+  there.
+- **Review incident types and severities**, or switch to the **security
+  team template**. The template adds phishing, compromised account,
+  ransomware and data breach, a Legal role, breach-assessment and materiality
+  forms, and escalation of material incidents to Legal. It is offered only
+  while the settings are untouched.
+- **Choose who responds to each kind of incident:** pick people from your
+  Slack workspace under **Settings → Incident types**.
+- **Connect paging** (PagerDuty or Opsgenie).
+- **Invite your teammates**, or turn on Sign in with Slack.
+
+Dismiss it whenever you like.
 
 **Setting up without a browser:** `python -m firstresponder setup` does the
 same in the terminal, and `setup --yes --pack security --bot-token xoxb-…

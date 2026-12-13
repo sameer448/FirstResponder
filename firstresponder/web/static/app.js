@@ -69,3 +69,16 @@ document.addEventListener("keydown", function (e) {
   var q = document.getElementById("global-q");
   if (q) { e.preventDefault(); q.focus(); q.select(); }
 });
+
+// Filter a long list of people: <input data-filter-for="select-id">. Chosen people stay visible.
+document.addEventListener("input", function (e) {
+  var id = e.target.getAttribute && e.target.getAttribute("data-filter-for");
+  if (!id) return;
+  var q = e.target.value.toLowerCase();
+  var select = document.getElementById(id);
+  if (!select) return;
+  for (var i = 0; i < select.options.length; i++) {
+    var o = select.options[i];
+    o.hidden = !!q && !o.selected && o.text.toLowerCase().indexOf(q) === -1;
+  }
+});

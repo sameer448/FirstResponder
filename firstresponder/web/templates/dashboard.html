@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "macros.html" import sev, status, person, avatar, icon, private_pill with context %}
+{% from "macros.html" import sev, status, person, avatar, icon, private_pill, csrf_field with context %}
 {% block title %}Overview{% endblock %}
 {% block crumbs %}<span class="here">Overview</span>{% endblock %}
 {% block body %}
@@ -8,6 +8,62 @@
   <div class="actions"><a class="btn" href="/tasks">{{ icon('tasks', 'sm') }} Follow-ups</a>
     <a class="btn primary" href="/incidents?state=open">{{ icon('alert', 'sm') }} Active incidents</a></div>
 </div>
+
+{% if checklist %}
+<section class="card getting-started" aria-labelledby="gs-title">
+  <div class="card-head">
+    <h2 id="gs-title">Getting started</h2>
+    <span class="meta">{{ checklist_done }} of {{ checklist | length }} done</span>
+    <form method="post" action="/getting-started/dismiss" class="inline gs-dismiss">{{ csrf_field() }}
+      <button class="btn ghost small" title="Hide this checklist">Dismiss</button></form>
+  </div>
+  <div class="gs-progress" role="progressbar" aria-valuemin="0" aria-valuemax="{{ checklist | length }}" aria-valuenow="{{ checklist_done }}">
+    <span class="w{{ ((checklist_done / checklist | length * 10) | round(0, 'floor') | int) * 10 }}"></span></div>
+  <ol class="gs-items">
+  {% for item in checklist %}
+    <li class="{{ 'done' if item.done }}">
+      <span class="gs-mark">{% if item.done %}{{ icon('tick', 'sm') }}{% endif %}</span>
+      <div class="gs-body">
+        <div class="gs-title">{{ item.title }}</div>
+        <div class="gs-why">{{ item.why }}</div>
+        {% if not item.done %}<div class="gs-actions">
+        {% if item.key == 'practice' %}
+          {% if members %}
+          <form method="post" action="/getting-started/practice" class="row">{{ csrf_field() }}
+            <select name="lead" aria-label="Who leads the practice incident" required>
+              <option value="">Who leads it?</option>
+              {% for m in members %}<option value="{{ m.id }}" {{ 'selected' if m.id == linked_slack }}>{{ m.name }}</option>{% endfor %}
+            </select>
+            {% if not linked_slack %}<label class="check"><input type="checkbox" name="me" checked> This is me</label>{% endif %}
+            <button class="btn primary">Start practice incident</button>
+          </form>
+          {% else %}<span class="small">In Slack, type <code>{{ config.slash_command }} drill</code>.</span>{% endif %}
+        {% elif item.key == 'announce' %}
+          {% if managed %}<span class="small">Settings are managed in git: set <code>announce_channel</code> there.</span>
+          {% else %}<form method="post" action="/getting-started/announce" class="inline">{{ csrf_field() }}
+            <button class="btn">{{ icon('hash', 'sm') }} Create #incidents</button></form>{% endif %}
+        {% elif item.key == 'types' %}
+          <a class="btn" href="/settings/types">Incident types</a>
+          <a class="btn" href="/settings/catalog">Severities and roles</a>
+          {% if template_switch and not managed %}
+          <form method="post" action="/getting-started/security-template" class="inline" data-confirm="Replace the starter settings with the security team template?">{{ csrf_field() }}
+            <button class="btn">Use the security team template</button></form>{% endif %}
+          <form method="post" action="/getting-started/types" class="inline">{{ csrf_field() }}
+            <button class="btn ghost">Looks good</button></form>
+        {% elif item.key == 'invites' %}
+          <a class="btn" href="/settings/types">Choose people</a>
+        {% elif item.key == 'paging' %}
+          <a class="btn" href="/settings/workflows/page-on-call.yaml">Set up paging</a>
+        {% elif item.key == 'teammates' %}
+          <a class="btn" href="/settings/users">Invite teammates</a>
+        {% endif %}
+        </div>{% endif %}
+      </div>
+    </li>
+  {% endfor %}
+  </ol>
+</section>
+{% endif %}
 
 <div class="stats">
   <div class="stat {{ 'alert' if stats.open }}"><div class="l">Active incidents</div><div class="n">{{ stats.open }}</div>

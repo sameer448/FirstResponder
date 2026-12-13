@@ -140,13 +140,47 @@ def starter_types(pack: str) -> list[tuple[str, str]]:
     return [(slugify(str(key)), str(value.get("name") or key)) for key, value in raw["incident_types"].items()]
 
 
+def starter_text(pack: str, *, timezone: str = "", invites: dict | None = None, port: int | None = None,
+                 host: str | None = None) -> str:
+    """A starter pack's settings file, with the given time zone, invitees per
+    incident type (slug -> people), and web address. Comments are kept."""
+    import io
+
+    from ruamel.yaml import YAML
+
+    from .naming import slugify
+
+    if pack not in PACKS:
+        raise ValueError(f"pack must be one of {', '.join(PACKS)}")
+    yaml = YAML()
+    yaml.preserve_quotes = True
+    yaml.width = 120
+    doc = yaml.load((STARTER_DIR / pack / "firstresponder.yaml").read_text(encoding="utf-8"))
+    if timezone:
+        doc["channel"]["timezone"] = timezone
+    for key, itype in doc["incident_types"].items():
+        chosen = (invites or {}).get(slugify(str(key)))
+        if chosen:
+            itype["invite_users"] = list(dict.fromkeys(chosen))
+    if host:
+        doc["api"]["host"] = host
+    if port:
+        doc["api"]["port"] = int(port)
+    out = io.StringIO()
+    yaml.dump(doc, out)
+    return out.getvalue()
+
+
+def starter_workflows(pack: str) -> dict[str, str]:
+    """file name -> text of a starter pack's workflow files."""
+    return {p.name: p.read_text(encoding="utf-8") for p in sorted((STARTER_DIR / pack / "workflows").glob("*.yaml"))}
+
+
 def install_starter(pack: str, config_path: Path, *, timezone: str = "", invites: dict | None = None,
                     port: int | None = None, docker: bool = False, force: bool = False) -> list[str]:
     """Write the starter settings and workflows. invites: incident type slug ->
     the people invited to that kind of incident (Slack IDs or emails). Never
     overwrites a file unless force (the settings file only); returns what it did."""
-    from ruamel.yaml import YAML
-
     if pack not in PACKS:
         raise ValueError(f"pack must be one of {', '.join(PACKS)}")
     source = STARTER_DIR / pack
@@ -155,24 +189,10 @@ def install_starter(pack: str, config_path: Path, *, timezone: str = "", invites
     if config_path.exists() and not force:
         done.append(f"kept your {config_path.name}")
     else:
-        yaml = YAML()
-        yaml.preserve_quotes = True
-        yaml.width = 120
-        doc = yaml.load((source / "firstresponder.yaml").read_text(encoding="utf-8"))
-        if timezone:
-            doc["channel"]["timezone"] = timezone
-        from .naming import slugify
-
-        for key, itype in doc["incident_types"].items():
-            chosen = (invites or {}).get(slugify(str(key)))
-            if chosen:
-                itype["invite_users"] = list(dict.fromkeys(chosen))
-        if docker:
-            doc["api"]["host"] = "0.0.0.0"
-        if port:
-            doc["api"]["port"] = int(port)
+        text = starter_text(pack, timezone=timezone, invites=invites, port=port,
+                            host="0.0.0.0" if docker else None)
         with config_path.open("w", encoding="utf-8", newline="\n") as fh:
-            yaml.dump(doc, fh)
+            fh.write(text)
         done.append(f"wrote {config_path} (the {pack} starter)")
     workflows = config_path.parent / "workflows"
     workflows.mkdir(exist_ok=True)
@@ -263,6 +283,58 @@ def free_port(host: str, start: int, tries: int = 20) -> int:
             except OSError:
                 continue
     return start
+
+
+# ---- the Getting started checklist ----------------------------------------------------------------------
+
+PAGING_ACTIONS = ("pagerduty.event", "opsgenie.alert")
+
+
+def getting_started(config, repo, workflows) -> list[dict]:
+    """The dashboard's checklist, in the order we suggest. Each item: key, title,
+    why (one sentence), done. What each item links to is decided by the web UI."""
+    incidents = repo.list_incidents(limit=500)
+    users = [u for u in repo.users() if not u.disabled]
+    return [
+        {"key": "slack", "title": "Connect Slack", "done": True,
+         "why": "FirstResponder is connected and listening for /ir."},
+        {"key": "practice", "title": "Run a practice incident", "done": any(i.is_drill for i in incidents),
+         "why": "See the whole flow safely: a marked channel with only you in it, no paging, left out of the metrics."},
+        {"key": "announce", "title": "Create an #incidents channel", "done": bool(config.announce_channel),
+         "why": "A public channel that gets a short notice whenever an incident is declared, so people know where "
+                "to look."},
+        {"key": "types", "title": "Review incident types and severities",
+         "done": bool(repo.get_state("onboarding.types_reviewed")),
+         "why": "Start from the defaults, or switch to the security team template while nothing is customised."},
+        {"key": "invites", "title": "Choose who responds to each kind of incident",
+         "done": any(t.invite_users or t.invite_groups for t in config.incident_types),
+         "why": "People added to an incident's channel as soon as it is declared. The declarer is always added."},
+        {"key": "paging", "title": "Connect paging",
+         "done": any(w.enabled and any(st.action in PAGING_ACTIONS for st in w.steps) for w in workflows),
+         "why": "Page on-call through PagerDuty or Opsgenie for serious incidents."},
+        {"key": "teammates", "title": "Invite your teammates", "done": len(users) > 1 or bool(config.web.sso),
+         "why": "Give colleagues their own logins, or turn on Sign in with Slack."},
+    ]
+
+
+def practice_declaration(config, now):
+    """The practice incident started from the Getting started checklist."""
+    from datetime import timedelta
+
+    from .forms import Declaration
+
+    types = [t.slug for t in config.incident_types]
+    severities = [s.slug for s in config.severities]
+    return Declaration(
+        name="Practice: getting to know FirstResponder",
+        summary="A practice run. Nothing is wrong: try the buttons on the pinned card.",
+        type_slug=config.default_incident_type or types[0],
+        severity_slug=severities[len(severities) // 2],
+        current_status="- Practising",
+        next_steps="- Post an update\n- Assign a role\n- Add a task\n- Resolve it",
+        next_update=now + timedelta(minutes=30),
+        drill=True,
+    )
 
 
 # ---- secrets the settings refer to -------------------------------------------------------------------

@@ -5,26 +5,34 @@ migrations); back up the database before upgrading.
 
 ## Unreleased
 
-### Setup in the browser
+### Setup in the browser, then a checklist
 - **A setup page:** started without Slack tokens, FirstResponder serves a
   setup page instead of exiting. It prints the address and a one-time setup
   code; ten wrong codes lock the page until a restart.
-- **The steps:**
+- **Two steps,** modelled on hosted incident tools:
   1. connect Slack: one click creates the app from the manifest, and the
      tokens are checked on the spot;
-  2. choose the general or security starter;
-  3. choose who is invited to each kind of incident, from the Slack
-     workspace's members (a grid for small workspaces, searchable lists for
-     larger ones) or by email, plus the time zone, pre-filled from the
-     browser;
-  4. create your admin account with your own password, and pick yourself in
-     Slack for the welcome message;
-  5. review. FirstResponder then starts without a restart.
-- **Ports:** if 8080 is taken, the next free port is used and saved in the
-  settings.
-- **Who is invited is set per incident type.** The command-line setup no
-  longer asks for one list of people for every incident; its `--invite`
-  option is gone.
+  2. create your login.
+
+  FirstResponder then starts with the general starter and the browser's
+  time zone, without a restart. If 8080 is taken, the next free port is used
+  and saved.
+- **A "Getting started" checklist** on the dashboard for administrators:
+  - a practice incident started from the web, which can link your login to
+    your Slack account and send a welcome guide;
+  - one-click `#incidents` announcement channel;
+  - review incident types, or switch to the security team template while
+    nothing is customised;
+  - choose who responds to each kind of incident;
+  - connect paging;
+  - invite teammates.
+
+  Progress is kept in a new `app_state` table (migration 0012), and the
+  checklist can be dismissed.
+- **Settings → Incident types** has a picker of Slack workspace members for
+  who is invited, plus emails or IDs for anyone else.
+- **The command-line setup** no longer asks for one list of people for every
+  incident; its `--invite` option is gone.
 - **Clear messages** instead of tracebacks when FirstResponder is started
   with Python older than 3.12, or without its packages installed.
 
