@@ -13,9 +13,19 @@
       <div class="help">ir-2026-12-02-<strong>this</strong>-incident-name</div></div>
   </div>
   <div class="row">
-    <div class="grow field"><label for="iu">Invite these people</label>
+    <div class="grow field"><label for="ip">Invite these people</label>
+      {% if members %}
+      <input type="search" class="filter" data-filter-for="ip" placeholder="Search people" aria-label="Search people">
+      <select id="ip" name="invite_people" multiple size="6">
+        {% for m in members %}<option value="{{ m.id }}" {{ 'selected' if t and m.id in t.invite_users }}>{{ m.name }}{% if m.handle %} (@{{ m.handle }}){% endif %}</option>{% endfor %}
+      </select>
+      <div class="help">Added to the incident's channel as soon as it is declared. Hold Ctrl (⌘ on a Mac) to pick several.</div>
+      <label for="iu" class="small muted">Others, by email or Slack ID, one per line</label>
+      <textarea id="iu" name="invite_users" rows="2" placeholder="oncall@example.com">{{ other_invites | join('\n') }}</textarea>
+      {% else %}
       <textarea id="iu" name="invite_users" placeholder="U0123ABCD&#10;oncall@example.com">{{ t.invite_users | join('\n') if t }}</textarea>
-      <div class="help">One per line: Slack user IDs (U…) or email addresses.</div></div>
+      <div class="help">One per line: Slack user IDs (U…) or email addresses.</div>
+      {% endif %}</div>
     <div class="grow field"><label for="ig">Invite these user groups</label>
       <textarea id="ig" name="invite_groups" placeholder="secops-oncall">{{ t.invite_groups | join('\n') if t }}</textarea>
       <div class="help">Slack user group handles or IDs (S…). Needs a paid Slack plan.</div></div>

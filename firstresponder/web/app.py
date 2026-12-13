@@ -498,7 +498,129 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
         return render(request, view, "dashboard.html", open_incidents=open_, stats=stats, by_sev=by_sev,
                       recent=recent, my_tasks=open_tasks[:8], task_incidents=by_id, weeks=weeks, chart=chart, spark=spark,
                       attention=attention[:6],
-                      sev_max=max([n for _, n in by_sev] + [1]))
+                      sev_max=max([n for _, n in by_sev] + [1]), **getting_started_ctx(view))
+
+    # ---- Getting started checklist (admins, until it is done or dismissed) ----------------------------
+
+    members_cache: dict = {}
+
+    def slack_members() -> list[dict]:
+        """Workspace members for pickers, cached for ten minutes."""
+        from ..onboarding import slack_members as fetch
+
+        hit = members_cache.get("members")
+        if hit and hit[0] > time.monotonic():
+            return hit[1]
+        members = fetch(lambda _token: service.slack, "") if service.slack is not None else []
+        members_cache["members"] = (time.monotonic() + 600, members)
+        return members
+
+    def settings_untouched() -> bool:
+        """No one has changed the settings yet (only the starter, as written at setup)."""
+        return not [r for r in repo.revisions(limit=20) if r.actor != "(file)"] and \
+            not [i for i in repo.list_incidents(limit=50) if not i.is_drill]
+
+    def getting_started_ctx(view) -> dict:
+        from ..onboarding import getting_started
+
+        if not view.can("admin") or repo.get_state("onboarding.dismissed"):
+            return {}
+        items = getting_started(cfg(), repo, list(runtime.engine.workflows) if runtime.engine else [])
+        practice = next(i for i in items if i["key"] == "practice")
+        return {"checklist": items, "checklist_done": sum(1 for i in items if i["done"]),
+                "members": slack_members() if not practice["done"] else [],
+                "linked_slack": view.user.slack_user_id if view.user else None,
+                "template_switch": settings_untouched() and repo.get_state("onboarding.template") != "security"}
+
+    @action("/getting-started/practice", "admin")
+    def gs_practice(request, view, form):
+        from ..onboarding import practice_declaration, send_welcome
+
+        lead = str(form.get("lead", ""))
+        if lead not in {m["id"] for m in slack_members()}:
+            flash(view, "Choose who leads the practice incident.", "error")
+            return back("/")
+        try:
+            inc = service.declare(practice_declaration(cfg(), clock()), lead, actor=view.actor)
+        except IncidentError as exc:
+            flash(view, str(exc), "error")
+            return back("/")
+        if form.get("me") == "on" and view.user and not view.user.slack_user_id:
+            repo.update_user(view.user.id, slack_user_id=lead)
+            send_welcome(lambda _t: service.slack, "", lead, command=cfg().slash_command, team="",
+                         web_url=cfg().web.public_url or "", username=view.user.username,
+                         config_path=runtime.config_path, pack=repo.get_state("onboarding.template") or "general")
+        channel = f" in #{inc.channel_name}" if inc.channel_name else ""
+        flash(view, f"Practice incident started{channel}. Open Slack and try the buttons on the pinned card.")
+        return back(f"/incidents/{inc.id}")
+
+    @action("/getting-started/announce", "admin")
+    def gs_announce(request, view, form):
+        from ..service import slack_error
+
+        if cfg().managed_by.git:
+            flash(view, "Settings are managed in git: add announce_channel there.", "error")
+            return back("/")
+        channel = None
+        for name in ("incidents", "incident-announcements", "incidents-feed"):
+            try:
+                channel = service.slack.conversations_create(name=name, is_private=False)["channel"]
+                break
+            except Exception as exc:
+                if slack_error(exc) != "name_taken":
+                    flash(view, f"Slack would not create the channel ({slack_error(exc)}).", "error")
+                    return back("/")
+        if channel is None:
+            flash(view, "#incidents and its alternatives are taken. Set announce_channel under Settings → General.",
+                  "error")
+            return back("/")
+
+        def change(doc):
+            doc["announce_channel"] = channel["id"]
+        if save(view, change, f"Created #{channel['name']} for incident announcements",
+                f"Created #{channel['name']}. Invite your team to it in Slack.", "/") is None:
+            return back("/")
+        try:
+            service.slack.chat_postMessage(channel=channel["id"], text=(
+                ":wave: This channel gets a short notice whenever an incident is declared: its number, type and "
+                "severity, never private details. Each incident gets its own channel; join it from here."))
+        except Exception:
+            pass
+        return back("/")
+
+    @action("/getting-started/types", "admin")
+    def gs_types(request, view, form):
+        repo.set_state("onboarding.types_reviewed", True, clock())
+        return back("/")
+
+    @action("/getting-started/security-template", "admin")
+    def gs_security(request, view, form):
+        from ..onboarding import starter_text, starter_workflows
+
+        if not settings_untouched():
+            flash(view, "The settings have been changed since setup, so the template was not applied. Add the "
+                        "security incident types under Settings → Incident types instead.", "error")
+            return back("/")
+        api = cfg().api
+        text = starter_text("security", timezone=cfg().timezone, port=api.port, host=api.host)
+        try:
+            store.save_text(text, view.actor, "Switched to the security team template")
+            existing = set(store.workflow_files())
+            for name, wf_text in starter_workflows("security").items():
+                if name not in existing:
+                    store.save_workflow(name, wf_text, view.actor, "Security team template")
+        except (ConfigError, WorkflowError) as exc:
+            flash(view, f"Could not apply the template: {exc}", "error")
+            return back("/")
+        repo.set_state("onboarding.template", "security", clock())
+        flash(view, "Switched to the security team template: phishing, compromised account, ransomware and data "
+                    "breach types, a Legal role, breach and materiality forms.")
+        return back("/settings/types")
+
+    @action("/getting-started/dismiss", "admin")
+    def gs_dismiss(request, view, form):
+        repo.set_state("onboarding.dismissed", form.get("show") != "1", clock())
+        return back("/")
 
     def sparkline(values: list[int], width: int = 88, height: int = 30) -> dict:
         top = max(values + [1])
@@ -1080,7 +1202,10 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
         itype = None if slug == "new" else cfg().incident_type(slug)
         if slug != "new" and itype is None:
             raise HTTPException(404)
-        return settings_page(request, view, "settings/type.html", t=itype)
+        members = slack_members()
+        known = {m["id"] for m in members}
+        others = [u for u in (itype.invite_users if itype else ()) if u not in known]
+        return settings_page(request, view, "settings/type.html", t=itype, members=members, other_invites=others)
 
     @action("/settings/types/{slug}", "admin")
     def save_type(request, view, form, slug: str):
@@ -1106,7 +1231,8 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
             values = {
                 "name": str(form.get("name", "")).strip() or None,
                 "channel_slug": slugify(str(form.get("channel_slug", ""))) or None,
-                "invite_users": lines(form.get("invite_users")) or None,
+                "invite_users": list(dict.fromkeys([str(v) for v in form.getlist("invite_people")]
+                                                   + lines(form.get("invite_users")))) or None,
                 "invite_groups": lines(form.get("invite_groups")) or None,
                 "bookmarks": [flow({"title": r["title"], "url": r["url"]}) for r in rows(form, "title", "url")] or None,
                 "zoom": None if form.get("zoom") == "on" else False,
@@ -1117,6 +1243,7 @@ def mount_web(app: FastAPI, *, runtime, store, clock: Callable[[], datetime] | N
                     spec.pop(k, None)
                 else:
                     spec[k] = v
+        repo.set_state("onboarding.types_reviewed", True, clock())
         return save(view, change, f"{'Added' if new else 'Edited'} incident type {key}",
                     f"Incident type {key} saved.", "/settings/types") or back(f"/settings/types/{slug}")
 

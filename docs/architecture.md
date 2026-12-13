@@ -465,20 +465,35 @@ runs), so a restart neither repeats nor skips anything.
   - It serves a separate small FastAPI app on the settings' address (or
     127.0.0.1:8080, or the next free port; 0.0.0.0 in Docker), with the same
     CSP.
-  - The one-time setup code is printed on start (`setup_code()`, 8
-    characters without look-alikes). Ten wrong codes lock the page until a
-    restart. A correct code sets a `SameSite=Strict` session cookie, and
-    every POST also carries a CSRF token.
-  - Steps: Slack (`check_slack`, then `slack_members` from `users.list`),
-    starter, people per incident type (a grid for 12 members or fewer,
-    otherwise searchable lists, plus emails), account (password rules from
-    `web/auth.py`), review.
-  - Finishing calls `install_starter` (with `invites` and the port),
-    `write_secrets`, `create_admin` and `send_welcome`, then stops the setup
-    server. `cmd_run` loads the new `.env` and starts as usual on the same
-    port, and the page's meta refresh lands on `/login`.
-  - With an existing settings file, the starter and people steps are
-    skipped and the file is kept.
+  - The one-time setup code is printed on start; ten wrong codes lock the
+    page until a restart. A correct code sets a `SameSite=Strict` session
+    cookie, and every POST carries a CSRF token.
+  - Steps: Slack (`check_slack`), then your login (password rules from
+    `web/auth.py`, and the browser's time zone in a hidden field).
+  - Finishing calls `install_starter("general", ...)`, `write_secrets` and
+    `create_admin`, then stops the setup server. `cmd_run` loads the new
+    `.env` and starts as usual on the same port.
+  - An existing settings file is kept.
+- **Getting started checklist** (`onboarding.getting_started`, shown by
+  `web/app.py` to admins):
+  - items: Slack, practice incident, `#incidents`, incident types, who
+    responds, paging, teammates;
+  - each one is done when the data says so: a drill exists,
+    `announce_channel` is set, any `invite_users`, an enabled paging step,
+    more than one user or SSO;
+  - incident types are "reviewed" via an `app_state` flag (`app_state` is
+    migration 0012), set by the **Looks good** button or by saving a type.
+- **Checklist actions** (`/getting-started/*`, admin, CSRF):
+  - `practice` declares `practice_declaration()` with the chosen lead, and
+    can link the user's `slack_user_id` and send `welcome_text`;
+  - `announce` creates a public `incidents` channel (falling back to
+    alternatives if the name is taken) and saves `announce_channel`;
+  - `security-template` replaces the settings with `starter_text("security")`
+    through `SettingsStore` (validated, with history) and adds its workflows,
+    only while no settings revision or real incident exists;
+  - `dismiss` hides the checklist.
+- **People pickers** use `onboarding.slack_members` (`users.list`, skipping
+  bots and deactivated accounts), cached for ten minutes.
 
 ### 5.9 Webhooks (`webhooks.py`)
 - **Sending:** the dispatcher sends due `pending` deliveries as a POST of the

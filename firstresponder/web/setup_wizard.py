@@ -5,10 +5,12 @@ web app instead of the bot, prints its address and a one-time setup code, and
 returns once the wizard has written everything; FirstResponder then starts as
 usual, on the same address.
 
-Steps: Slack (create the app from the manifest, paste and check the tokens)
-→ starter (general or security) → people (who is invited to each kind of
-incident, picked from the Slack workspace; a time zone) → your account (the
-first admin, and you in Slack for the welcome message) → review → done.
+Three screens, like the hosted incident tools: the setup code → connect Slack
+(create the app from the manifest, paste and check the tokens) → your login
+(the first admin). FirstResponder then starts with the general starter and the
+browser's time zone. Everything else (a practice incident, the #incidents
+channel, incident types, who is invited, paging, teammates) is a "Getting
+started" checklist on the dashboard, done in any order.
 
 Only someone with the setup code can use it: the code is printed where
 FirstResponder runs, and a wrong code ten times locks the wizard until a
@@ -26,7 +28,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
-from zoneinfo import ZoneInfo, available_timezones
+from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -37,11 +39,8 @@ from .. import __version__, onboarding
 
 log = logging.getLogger(__name__)
 HERE = Path(__file__).resolve().parent
-STEPS = (("slack", "Connect Slack"), ("starter", "Choose a starter"), ("people", "Who responds"),
-         ("account", "Your account"), ("review", "Review"))
+STEPS = (("slack", "Connect Slack"), ("account", "Create your login"))
 MAX_CODE_TRIES = 10
-_ZONES = sorted(z for z in available_timezones() if "/" in z and not z.startswith(("Etc/", "SystemV/", "posix/",
-                                                                                     "right/")))
 
 
 @dataclass
@@ -54,21 +53,9 @@ class WizardState:
     app_token: str = ""
     team: str = ""
     optional_missing: dict = field(default_factory=dict)
-    members: list = field(default_factory=list)
-    pack: str = "general"
-    invites: dict = field(default_factory=dict)       # type slug -> [Slack IDs or emails]
-    timezone: str = "UTC"
     username: str = ""
-    password: str = ""
-    email: str = ""
-    me: str = ""                                       # the admin's Slack user ID
     done: bool = False
     finished_lines: list = field(default_factory=list)
-
-    def reached(self, step: str) -> bool:
-        need = {"slack": True, "starter": bool(self.bot_token), "people": bool(self.bot_token),
-                "account": bool(self.bot_token), "review": bool(self.bot_token and self.username)}
-        return need[step]
 
 
 def create_setup_app(config_path: Path, *, code: str, client_factory: Callable, repo_factory: Callable,
@@ -165,73 +152,13 @@ def create_setup_app(config_path: Path, *, code: str, client_factory: Callable, 
             return page(request, "slack", manifest_link=onboarding.manifest_link(), errors=check.problems)
         state.bot_token, state.app_token, state.team = bot, app_token, check.team
         state.optional_missing = check.optional_missing
-        state.members = onboarding.slack_members(client_factory, bot)
-        return go("account" if existing_config else "starter")
-
-    # ---- 2. starter -------------------------------------------------------------------------------------
-
-    @app.get("/setup/starter", response_class=HTMLResponse)
-    def starter_page(request: Request):
-        if not (unlocked(request) and state.reached("starter")):
-            return RedirectResponse("/setup", status_code=303)
-        packs = {p: onboarding.starter_types(p) for p in onboarding.PACKS}
-        return page(request, "starter", packs=packs)
-
-    @app.post("/setup/starter")
-    async def starter_submit(request: Request):
-        form = await form_of(request)
-        if form is None or not state.reached("starter"):
-            return RedirectResponse("/setup", status_code=303)
-        pack = str(form.get("pack", ""))
-        if pack in onboarding.PACKS:
-            if pack != state.pack:
-                state.invites = {}
-            state.pack = pack
-        return go("people")
-
-    # ---- 3. people --------------------------------------------------------------------------------------
-
-    @app.get("/setup/people", response_class=HTMLResponse)
-    def people_page(request: Request):
-        if not (unlocked(request) and state.reached("people")):
-            return RedirectResponse("/setup", status_code=303)
-        return page(request, "people", types=onboarding.starter_types(state.pack), zones=_ZONES, emails=_emails(state))
-
-    @app.post("/setup/people")
-    async def people_submit(request: Request):
-        form = await form_of(request)
-        if form is None or not state.reached("people"):
-            return RedirectResponse("/setup", status_code=303)
-        known = {m["id"] for m in state.members}
-        invites, bad = {}, []
-        for slug, _name in onboarding.starter_types(state.pack):
-            chosen = [str(v) for v in form.getlist(f"invite_{slug}") if str(v) in known]
-            for email in str(form.get(f"emails_{slug}", "")).replace(";", ",").split(","):
-                email = email.strip().lower()
-                if not email:
-                    continue
-                if onboarding._EMAIL.match(email):
-                    chosen.append(email)
-                else:
-                    bad.append(email)
-            invites[slug] = list(dict.fromkeys(chosen))
-        state.invites = invites
-        zone = str(form.get("timezone", "") or "UTC")
-        try:
-            ZoneInfo(zone)
-            state.timezone = zone
-        except Exception:
-            bad.append(zone)
-        if bad:
-            return page(request, "people", types=onboarding.starter_types(state.pack), zones=_ZONES,
-                        emails=_emails(state), errors=[f"Not an email address or time zone: {', '.join(bad)}"])
         return go("account")
 
-    # ---- 4. account -------------------------------------------------------------------------------------
+    # ---- 2. your login, then finish -----------------------------------------------------------------
 
     @app.get("/setup/account", response_class=HTMLResponse)
     def account_page(request: Request):
-        if not (unlocked(request) and state.reached("account")):
+        if not (unlocked(request) and state.bot_token):
             return RedirectResponse("/setup", status_code=303)
         return page(request, "account")
 
@@ -240,11 +167,10 @@ def create_setup_app(config_path: Path, *, code: str, client_factory: Callable, 
         from . import auth
 
         form = await form_of(request)
-        if form is None or not state.reached("account"):
+        if form is None or not state.bot_token or state.done:
             return RedirectResponse("/setup", status_code=303)
         username = str(form.get("username", "")).strip().lower()
         password, again = str(form.get("password", "")), str(form.get("password2", ""))
-        me = str(form.get("me", ""))
         errors = []
         if not auth._USERNAME.match(username):
             errors.append("User names are 1-32 lowercase letters, numbers, dots, dashes or underscores.")
@@ -255,53 +181,24 @@ def create_setup_app(config_path: Path, *, code: str, client_factory: Callable, 
                 auth.check_new_password(password, username)
             except auth.AuthError as exc:
                 errors.append(str(exc))
-        if me and me not in {m["id"] for m in state.members}:
-            errors.append("Pick yourself from the list, or leave it empty.")
         if errors:
-            return page(request, "account", errors=errors, username=username, me=me)
-        state.username, state.password, state.me = username, password, me
-        state.email = str(form.get("email", "")).strip().lower()
-        return go("review")
+            return page(request, "account", errors=errors, username=username)
+        zone = str(form.get("timezone", "") or "UTC")      # filled in from the browser
+        try:
+            ZoneInfo(zone)
+        except Exception:
+            zone = "UTC"
 
-    # ---- 5. review and finish -------------------------------------------------------------------------
-
-    @app.get("/setup/review", response_class=HTMLResponse)
-    def review_page(request: Request):
-        if not (unlocked(request) and state.reached("review")):
-            return RedirectResponse("/setup", status_code=303)
-        names = {m["id"]: m["name"] for m in state.members}
-        types = [] if existing_config else onboarding.starter_types(state.pack)
-        return page(request, "review", types=types, names=names, port=port)
-
-    @app.post("/setup/review")
-    async def finish(request: Request):
-        form = await form_of(request)
-        if form is None or not state.reached("review") or state.done:
-            return RedirectResponse("/setup", status_code=303)
-        lines = onboarding.install_starter(state.pack, config_path, timezone=state.timezone,
-                                           invites=state.invites, port=port, docker=docker)
+        lines = onboarding.install_starter("general", config_path, timezone=zone, port=port, docker=docker)
         onboarding.write_secrets(config_path, bot_token=state.bot_token, app_token=state.app_token)
         lines.append("saved the Slack tokens in .env next to the settings")
-        url = env.get("DATABASE_URL") or onboarding.default_database_url(env)
-        repo = repo_factory(url)
+        repo = repo_factory(env.get("DATABASE_URL") or onboarding.default_database_url(env))
         if repo.users():
             lines.append("web UI accounts already exist; yours was not added")
         else:
-            onboarding.create_admin(repo, username=state.username, password=state.password, email=state.email,
-                                    slack_user_id=state.me or None, now=clock())
-            lines.append(f"created your web UI account '{state.username}'")
-        state.password = ""
-        if state.me:
-            from ..config import load_config
-
-            config = load_config(str(config_path))
-            problem = onboarding.send_welcome(
-                client_factory, state.bot_token, state.me, command=config.slash_command, team=state.team,
-                web_url=config.web.public_url or f"http://127.0.0.1:{port}", username=state.username,
-                config_path=config_path, pack=state.pack)
-            lines.append("sent you a welcome message in Slack" if problem is None
-                         else f"could not send the welcome message ({problem})")
-        state.finished_lines, state.done = lines, True
+            onboarding.create_admin(repo, username=username, password=password, now=clock())
+            lines.append(f"created your login '{username}'")
+        state.username, state.finished_lines, state.done = username, lines, True
         state.bot_token = state.app_token = ""
         on_done()
         return page(request, "done")
@@ -311,10 +208,6 @@ def create_setup_app(config_path: Path, *, code: str, client_factory: Callable, 
         return {"ok": True, "setup": True}
 
     return app
-
-
-def _emails(state: WizardState) -> dict:
-    return {slug: ", ".join(p for p in people if "@" in p) for slug, people in state.invites.items()}
 
 
 def setup_code() -> str:

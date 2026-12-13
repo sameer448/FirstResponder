@@ -489,3 +489,28 @@ table.matrix tbody tr:hover { background: var(--hover); }
 table.matrix input[type=checkbox] { width: 16px; height: 16px; cursor: pointer; }
 details.by-email { margin-bottom: 18px; }
 details.by-email summary { cursor: pointer; color: var(--link); margin-bottom: 10px; }
+
+/* ---- Getting started checklist ------------------------------------------------------------- */
+.getting-started { margin-bottom: 20px; }
+.getting-started .card-head { display: flex; align-items: center; gap: 12px; }
+.getting-started .card-head .meta { margin-right: auto; }
+.gs-progress { height: 6px; background: var(--border); border-radius: 3px; overflow: hidden; margin: 4px 0 14px; }
+.gs-progress span { display: block; height: 100%; background: var(--accent); width: 0; }
+.gs-progress span.w10 { width: 10%; } .gs-progress span.w20 { width: 20%; } .gs-progress span.w30 { width: 30%; }
+.gs-progress span.w40 { width: 40%; } .gs-progress span.w50 { width: 50%; } .gs-progress span.w60 { width: 60%; }
+.gs-progress span.w70 { width: 70%; } .gs-progress span.w80 { width: 80%; } .gs-progress span.w90 { width: 90%; }
+.gs-progress span.w100 { width: 100%; }
+.gs-items { list-style: none; padding: 0; margin: 0; display: grid; gap: 2px; }
+.gs-items li { display: flex; gap: 12px; padding: 12px 4px; border-top: 1px solid var(--border); }
+.gs-items li:first-child { border-top: 0; }
+.gs-mark { width: 20px; height: 20px; border-radius: 50%; border: 1.5px solid var(--faint); flex: none; display: grid;
+  place-items: center; margin-top: 1px; }
+.gs-items li.done .gs-mark { background: var(--ok); border-color: var(--ok); color: #fff; }
+.gs-items li.done .gs-title { color: var(--muted); text-decoration: line-through; }
+.gs-title { font-weight: 600; }
+.gs-why { color: var(--muted); font-size: 13px; margin-top: 2px; }
+.gs-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+.gs-actions form.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 0; }
+.gs-actions select { min-width: 200px; }
+select[multiple] { height: auto; min-height: 132px; padding: 6px; }
+select[multiple] option { padding: 3px 4px; border-radius: 4px; }
