@@ -93,6 +93,7 @@ runbooks and retrospectives. A web UI and a REST API sit on the same data.
     - computed fields and nested conditions;
     - a status page;
     - Google Meet;
+    - Jitsi Meet as an open-source video bridge (possible future integration);
     - Microsoft Teams;
     - regulatory clocks (GDPR, SEC, HIPAA), deferred on purpose.
 
