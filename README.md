@@ -934,6 +934,7 @@ set `web.public_url` to share it.
 - [x] Reliable workflows: runs queued in the database, resumed after a restart, retried on temporary failures, interrupted steps decided by a person
 - [x] Ready on install: guided `setup` (one-click Slack app, token checks, starter settings, first admin, welcome message), `doctor`, general and security starters, practice incidents
 - [ ] Next: computed fields and nested conditions; status page; Google Meet; Microsoft Teams
+- [ ] Future integrations: Jitsi Meet as an open-source video bridge (a room per incident, optional signed links for secured servers); GoAlert for self-hosted paging
 - [ ] Later: regulatory clocks (GDPR, SEC, HIPAA) with business-day deadlines
 
 ## Development
